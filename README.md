@@ -13,7 +13,7 @@ Built on pure Python, NumPy, Pillow, and PyOpenGL—no heavy game engines (Unity
 - **Simple Open/Close Mouth Loop & Auto-Blink:** Streamlined facial rig controller featuring a smooth open-to-close talking loop (`SetSpeakingMouth`), direct mouth openness helpers (`SetMouthOpen`, `OpenMouth`, `CloseMouth`), and natural periodic auto-blinking (`SetAutoBlink`).
 - **Configurable Toon Shading & Outlines:** Customize light direction, shadow tint, shadow softness, rim lighting, two-pass inverted-hull outlines, or supply custom GLSL vertex/fragment shaders at initialization.
 - **Procedural Idle Life & Camera Controls:** Built-in chest/spine/neck breathing (`SetAutoBreath`), damped cursor head tracking (`Drag`), camera presets (`face`, `bust`, `half`, `full`), and pixel-alpha hit detection (`HitPart`) for transparent desktop overlays.
-
+- **Additional** Partial animation application options
 ---
 
 ## Installation
