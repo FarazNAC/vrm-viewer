@@ -23,7 +23,7 @@ pip install vrm-viewer
 
 ### Directly from GitHub
 ```bash
-pip install git+https://github.com
+pip install git+https://github.com/FarazNAC/vrm-viewer
 ```
 
 ---
