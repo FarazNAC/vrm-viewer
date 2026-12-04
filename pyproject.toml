@@ -8,12 +8,12 @@ version = "1.0.0.post1"
 description = "A lightweight decoupled 3D VRM avatar rendering engine and modular framework for Python (live2d-py style)"
 readme = "README.md"
 authors = [
-    { name = "Developer", email = "developer@example.com" }
+    { name = "FarazNAC" }
 ]
-license = { text = "MIT" }
+license = "CC0-1.0"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Multimedia :: Graphics :: 3D Rendering",
 ]
