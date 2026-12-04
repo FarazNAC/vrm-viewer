@@ -1,20 +1,17 @@
 # vrm-viewer
 
-A lightweight, decoupled 3D VRM avatar rendering engine and modular framework for Python, designed as a drop-in **`live2d-py` style** alternative for 3D VRM models.
+A lightweight, decoupled 3D VRM avatar rendering engine and modular framework for Python, designed as a drop-in **`live2d-py` style** alternative for 3D VRM models (including **VRoid Studio** exports).
 
 Built on pure Python, NumPy, Pillow, and PyOpenGL—no heavy game engines (Unity, Godot, Blender) or browser stacks required.
 
 ## Features
 
-- **VRM 1.0 & VRM 0.x Support:** Parses `.vrm` (GLB) files natively or from raw memory `bytes`, automatically normalizing coordinate systems and bone orientations across versions.
-- **SpringBone Hair & Clothing Physics:** Integrated Verlet-based simulation parser (`VRMC_springBone` and VRM 0.x secondary animation) for real-time hair and clothing sway reacting dynamically to avatar movement.
-- **VRMA Animation Playback & Blending:** Automatically discovers and loads `.vrma` animation clips from disk or memory with smooth quaternion SLERP cross-fading, loop/one-shot controls, speed adjustment, and completion callbacks.
-- **Runtime Shader Injection & Custom Uniforms:** Swap vertex or fragment GLSL shaders at runtime without monkey-patching, pass custom uniforms (`float`, `vec2/3/4`, `mat3/4`), and attach `on_before_draw` / `on_after_draw` render hooks.
-- **Configurable Toon Shading & Outlines:** Customize light direction, shadow tint, shadow softness, rim lighting, and two-pass inverted-hull outlines via clean Python methods.
-- **Full Blendshape & Lip-Sync Pipeline:** GPU-accelerated morph target blending (`RGBA32F` morph textures) supporting all VRM 1.0 presets, custom blendshapes, VRM 0.x aliases, real-time audio RMS mouth openness, and multi-phoneme vowel lip-sync.
-- **Procedural Rigging & Camera Controls:** Apply additive or absolute bone rotations/translations, 3D world-space `LookAt` tracking, procedural chest breathing, and camera presets (`face`, `bust`, `half`, `full`).
-- **AI-Companion Ready:** Built-in procedural lip-sync (`SetSpeakingMouth`), automatic eye blinking, cursor head/eye tracking (`Drag`), and alpha-channel hit detection (`HitPart`) for transparent desktop overlays.
-- **`live2d-py` Compatible API:** Uses familiar methods (`glInit`, `LoadModel`, `Resize`, `Drag`, `Update`, `Draw`, `SetParamById`) so existing 2D VTuber/AI projects can swap in 3D avatars with minimal changes.
+- **VRM 1.0 & VRM 0.x Support:** Parses `.vrm` (GLB) files natively, automatically normalizing coordinate systems, yaw/pitch orientation, and blendshape weights across VRM 0.x and VRM 1.0 schemas.
+- **VRoid SpringBone Hair & Clothing Physics:** Integrated Verlet-based simulation parser (`VRMC_springBone` and VRM 0.x `secondaryAnimation` with sphere colliders) for real-time hair and outfit sway.
+- **VRMA Animation Playback & Cross-Fading:** Automatically discovers and loads `.vrma` animation clips in the model's directory with smooth quaternion SLERP cross-fading, loop/one-shot controls, speed scaling, and clip-end callbacks.
+- **Simple Open/Close Mouth Loop & Auto-Blink:** Streamlined facial rig controller featuring a smooth open-to-close talking loop (`SetSpeakingMouth`), direct mouth openness helpers (`SetMouthOpen`, `OpenMouth`, `CloseMouth`), and natural periodic auto-blinking (`SetAutoBlink`).
+- **Configurable Toon Shading & Outlines:** Customize light direction, shadow tint, shadow softness, rim lighting, two-pass inverted-hull outlines, or supply custom GLSL vertex/fragment shaders at initialization.
+- **Procedural Idle Life & Camera Controls:** Built-in chest/spine/neck breathing (`SetAutoBreath`), damped cursor head tracking (`Drag`), camera presets (`face`, `bust`, `half`, `full`), and pixel-alpha hit detection (`HitPart`) for transparent desktop overlays.
 
 ---
 
@@ -60,13 +57,13 @@ def main():
     model.LoadModel("avatar.vrm")  # Also auto-loads any .vrma files in the same folder
     model.Resize(width, height)
 
-    # Optional visual & expression customization
+    # Optional visual & facial controls
     model.SetOutline(enabled=True, width=0.0025, color=(0.20, 0.14, 0.30))
-    model.SetLighting(direction=(0.4, 0.8, 1.0), rim_strength=0.3)
     model.SetCameraPreset("bust")
-    model.SetExpression("happy", 0.75)
+    model.SetAutoBlink(True)
+    model.SetSpeakingMouth(True)
 
-    # Track cursor for head/eye following
+    # Track cursor for head following
     glfw.set_cursor_pos_callback(window, lambda win, x, y: model.Drag(x, y))
     glfw.set_framebuffer_size_callback(window, lambda win, w, h: model.Resize(w, h))
 
@@ -98,60 +95,80 @@ if __name__ == "__main__":
 
 ## API Reference
 
-### Core Lifecycle
+### Module-Level Callables
 
-| Method | Description |
+| Callable | Description |
 | :--- | :--- |
-| `vrm.glInit()` | Enables depth testing and alpha blending for VRM rendering. |
-| `model = vrm.Model(vrm_path=None, vertex_src=None, fragment_src=None)` | Creates a model instance (optionally loading a `.vrm` or compiling custom shaders immediately). |
-| `model.LoadModel(filepath)` | Loads a `.vrm` model and auto-discovers `.vrma` clips in the same directory. |
-| `model.LoadModelFromBytes(data, source_name="memory.vrm", discover_dir=None)` | Loads a `.vrm` model directly from in-memory bytes. |
-| `model.Resize(width, height)` | Updates the OpenGL viewport and camera aspect ratio. |
-| `model.Update(dt=None)` | Advances animations, SpringBone physics, expressions, lip-sync, blinking, breathing, and bone skinning matrices. |
+| `vrm.init()` | Initializes module state and returns `True`. |
+| `vrm.glInit()` | Enables OpenGL depth testing and standard alpha blending for VRM rendering. |
+| `vrm.dispose()` | Releases the currently active `VRMModel` and clears `VRM_CACHE` and `VRMA_CACHE`. |
+| `vrm.loadVRM(path)` | Parses and caches a `.vrm` file in `VRM_CACHE`. |
+| `vrm.playVRM(path)` | Loads a `.vrm` file into the currently active `VRMModel` instance. |
+| `vrm.playVRMA(anim_name, loop=None)` | Plays a loaded `.vrma` animation clip on the active `VRMModel`. |
+| `vrm.get_active_vrm_model()` | Returns the currently active `VRMModel` instance (or `None`). |
+| `vrm.set_active_vrm_model(model)` | Sets the global active `VRMModel` reference. |
+
+---
+
+### Core Model Lifecycle (`vrm.VRMModel` / `vrm.Model`)
+
+| Callable | Description |
+| :--- | :--- |
+| `vrm.Model(vrm_path=None, vertex_src=None, fragment_src=None)` | Creates a model instance (optionally loading a `.vrm` or compiling custom GLSL shaders immediately). Supports context managers (`with vrm.Model(...) as model:`). |
+| `model.LoadModel(filepath)` | Loads a `.vrm` model from disk and auto-discovers `.vrma` clips in the same directory. |
+| `model.Resize(width, height)` | Updates the OpenGL viewport dimensions and camera aspect ratio. |
+| `model.Update(dt=None)` | Advances animations, SpringBone physics, mouth loop, auto-blink, breathing, head tracking, and bone skinning matrices. |
 | `model.Draw()` | Renders the model (including the outline pass if enabled) to the active OpenGL framebuffer. |
-| `model.Release()` | Frees OpenGL VAOs, VBOs, textures, bone buffers, and shader programs. Supports `with vrm.Model(...) as model:`. |
+| `model.Release(release_shader=True)` | Frees OpenGL VAOs, VBOs, textures, bone buffers, and optionally the compiled shader program. |
 
-### Camera & Positioning
-- `model.SetScale(scale)` — Adjusts camera distance (`0.4` to `6.0`, default `3.5`).
-- `model.SetOffset(x, y)` — Pans the avatar horizontally/vertically.
-- `model.SetYaw(radians)` / `model.SetPitch(radians)` — Rotates the avatar root orientation.
-- `model.SetCamera(eye, target, fov, near, far)` — Customizes camera view and projection matrices.
-- `model.SetCameraPreset(preset)` — Quick framing presets (`"face"`, `"bust"`, `"half"`, `"full"`).
-- `model.ResetCamera()` — Reverts camera to default values.
+---
 
-### Shaders, Lighting & Outlines
-- `model.SetLighting(...)` — Configures light direction, color, ambient light, shadow tint/threshold/softness, rim color/strength/power.
-- `model.SetOutline(enabled=True, width=0.0025, color=..., tint_with_albedo=True)` — Toggles and styles the two-pass inverted-hull outline.
-- `model.SetShaders(vertex_src=..., fragment_src=..., vertex_path=..., fragment_path=...)` — Atomically compiles and injects custom GLSL shaders at runtime.
-- `model.ResetShaders()` — Reverts to built-in toon shaders.
-- `model.SetCustomUniform(name, value)` — Passes custom uniforms (`int`, `float`, `vec2/3/4`, `mat3/4`) to active shaders.
-- `model.SetRenderHooks(on_before_draw=..., on_after_draw=...)` — Attaches custom callback hooks around the render pass.
+### Mouth, Blinking & Expressions
 
-### Animation, Expressions & Lip-Sync
-- `model.PlayClip(clip_name, loop=True, blend_duration=0.35, return_to_idle=True)` — Cross-fades to a loaded `.vrma` clip by filename (e.g., `"Idle.vrma"`).
-- `model.LoadVRMA(filepath)` / `model.LoadVRMAFromBytes(data, clip_name)` — Loads external animation files or memory buffers.
-- `model.SetAnimationSpeed(speed)` — Scales animation playback speed.
-- `model.PauseAnimation(paused=True)` — Pauses or resumes animation playback.
-- `model.SetClipEndCallback(callback)` — Triggers when a non-looping clip finishes.
-- `model.GetExpressions()` / `model.GetExpression(name)` — Inspects available model blendshapes.
-- `model.SetExpression(name, weight, duration=0.0)` — Sets an expression weight (`0.0` to `1.0`) with optional smooth fade duration.
-- `model.ResetExpressions(duration=0.15)` — Clears all active expressions.
-- `model.SetSpeakingMouth(active: bool)` — Toggles smooth procedural talking mouth movement (ideal for TTS output).
-- `model.SetMouthOpen(value)` — Sets real-time mouth openness (`0.0` to `1.0`) from audio RMS or mic input.
-- `model.SetLipSync(vowels_dict)` — Sets multi-phoneme vowel weights (e.g., `{"aa": 0.7, "oh": 0.3}`).
-- `model.SetAutoBlink(enable: bool)` — Enables or disables automatic periodic blinking.
-- `model.SetAutoBreath(enable: bool)` — Enables or disables procedural chest/spine breathing.
+| Callable / Property | Description |
+| :--- | :--- |
+| `model.SetSpeakingMouth(active: bool)` | Starts or stops a smooth, natural open-to-close mouth loop (`0 -> peak -> 0`) with varied cadence and pauses. |
+| `model.SetMouthOpen(value: float)` | Manually sets mouth openness (`0.0` to `1.0`) and stops the speaking loop. |
+| `model.OpenMouth(amount: float = 0.7)` | Convenience helper to open the mouth to `amount`. |
+| `model.CloseMouth()` | Convenience helper to close the mouth (`0.0`). |
+| `model.SetAutoBlink(enable: bool)` | Enables or disables periodic auto-blinking (`~2.6s–5.2s` interval). |
+| `model.SetExpression(name, weight, duration=0.0)` | Sets a supported expression (`"aa"`, `"blink"`, `"happy"`, `"sad"`, `"angry"`, `"neutral"`) with optional fade duration in seconds. |
+| `model.mouth_weight` | Property (get/set `float`): current smoothed mouth openness weight (`0.0` to `1.0`). |
+| `model.blink_weight` | Read-only property (`float`): current blink closure weight (`0.0` to `1.0`). |
+| `model.auto_blink` | Property (get/set `bool`): toggles periodic auto-blinking. |
 
-### Bone Overrides, Tracking & Hit Testing
-- `model.GetBoneNames()` — Returns a list of all available humanoid bone names.
-- `model.SetBoneRotation(bone_name, rotation, additive=True, is_degrees=False)` — Applies additive or absolute bone rotations (Euler angles or quaternions).
-- `model.SetBoneTranslation(bone_name, offset, additive=True)` — Overrides bone translations.
-- `model.ClearBoneOverrides()` — Resets all procedural bone overrides.
-- `model.LookAt(world_pos)` — Directs head and eyes smoothly toward a 3D world coordinate.
-- `model.ClearLookAt()` — Clears 3D world LookAt tracking.
-- `model.Drag(x, y)` — Smoothly rotates neck, head, and eyes toward cursor coordinates (accepts pixel coordinates or normalized `[-1, 1]` coordinates).
-- `model.SetHeadFollowing(enable: bool)` — Enables or disables cursor head/eye tracking.
-- `model.HitPart(x, y)` — Checks pixel alpha under `(x, y)` to detect clicks on the avatar mesh (useful for click-through transparent desktop windows).
+---
+
+### Animation Playback (`VRMA`)
+
+| Callable / Attribute | Description |
+| :--- | :--- |
+| `model.LoadVRMA(filepath, clip_name=None)` | Loads an external `.vrma` animation file and retargets it to the model's skeleton. |
+| `model.PlayClip(clip_name, loop=None, blend_duration=None)` | Cross-fades to a loaded `.vrma` clip by filename (e.g., `"Idle.vrma"`). |
+| `model.anim_enabled` | `bool` (default `True`): enables or disables skeletal clip playback. |
+| `model.anim_paused` | `bool` (default `False`): pauses or resumes the active animation clip. |
+| `model.anim_speed` | `float` (default `1.0`): playback speed multiplier. |
+| `model.blend_duration` | `float` (default `0.35`): default cross-fade duration in seconds when switching clips. |
+| `model.on_clip_end` | Optional callable `fn(model, clip_name)`: invoked when a non-looping clip finishes. |
+
+---
+
+### Camera, Pose, Physics & Hit Testing
+
+| Callable / Attribute | Description |
+| :--- | :--- |
+| `model.SetCamera(eye=None, target=None, fov=None, near=None, far=None)` | Customizes camera position, look-at target, field of view, and clipping planes. |
+| `model.SetCameraPreset(preset)` | Applies quick framing presets: `"face"`, `"bust"`, `"half"`, or `"full"`. |
+| `model.ResetCamera()` | Resets camera parameters to defaults. |
+| `model.SetOutline(enabled=True, width=..., color=...)` | Toggles and configures the two-pass inverted-hull toon outline. |
+| `model.SetAutoBreath(enable: bool)` | Enables or disables procedural chest, spine, and neck breathing motion. |
+| `model.SetBreathIntensity(intensity: float)` | Scales breathing motion amplitude (`0.0` to `3.0`, default `1.0`). |
+| `model.SetHeadFollowing(enable: bool)` | Enables or disables cursor head tracking. |
+| `model.Drag(x, y)` | Smoothly rotates neck and head toward cursor coordinates (accepts pixel coordinates or normalized `[-1, 1]` values). |
+| `model.HitPart(x, y, return_all=False)` | Samples framebuffer pixel alpha at `(x, y)` to detect clicks on the avatar mesh (`bool` or `["HitPartBody"]`). |
+| `model.on_before_draw` / `model.on_after_draw` | Optional render hooks `fn(model)` called immediately before and after `Draw()`. |
+| `model.spring_enabled` | `bool` (default `True`): toggles Verlet SpringBone physics for hair and clothing. |
+| `model.light_dir`, `model.light_color`, `model.shadow_tint`, `model.rim_color`, `model.rim_strength` | Direct attributes for customizing toon lighting and rim highlights. |
 
 ---
 

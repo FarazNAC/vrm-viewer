@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 """
 =============================================================================
-VRM 3D Avatar Rendering Engine & Modular Framework (vrm_viewer.py)
+Simplified VRM 3D Avatar Rendering Engine (vrm_viewer.py)
 =============================================================================
-A decoupled, extensible Python module for loading and rendering VRM 1.0 / 0.x
-avatars and VRMA animations using OpenGL 3.3+ and GLFW, designed to integrate
-directly into any application's render loop (live2d-py style) or be customized
-at runtime without modifying library internals. Includes Verlet-based SpringBone physics.
+Streamlined build for VRoid Studio VRM 0.x & 1.0 models:
+1. Simple, clean mouth open/close loop (SetSpeakingMouth / SetMouthOpen)
+   - Uses ONLY the single primary mouth-open target ('aa' / 'Fcl_MTH_A')
+     with no multi-vowel mixing or expression stacking.
+   - Smoothly loops open -> close with natural cadence while speaking.
+2. Simple, clean auto-blink (SetAutoBlink)
+   - Uses ONLY the primary blink target ('blink' / 'Fcl_EYE_Close').
+   - Smooth eyelid close -> brief hold -> open every ~3–5 seconds.
+3. Fixed per-primitive morph texture binding (prevents face mesh distortion).
 =============================================================================
 """
 
 from __future__ import annotations
 
 import os
-import sys
 import math
 import time
 import json
 import io
 import base64
+import random
 import struct
 import ctypes
-import random
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -36,7 +40,7 @@ except ImportError:
 
 
 # =============================================================================
-# 1. REGISTRY, CONSTANTS & GLOBALS
+# 1. GLOBALS & CONSTANTS
 # =============================================================================
 
 VRM_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -44,39 +48,18 @@ VRMA_CACHE: Dict[str, Dict[str, Any]] = {}
 _ACTIVE_VRM_MODEL: Optional["VRMModel"] = None
 _GLOBAL_HEAD_FOLLOWING: bool = True
 
-MAX_MORPH_TARGETS: int = 64
+MAX_MORPH_TARGETS: int = 16
 MORPH_TEX_WIDTH: int = 1024
 
 _EXPRESSION_ALIASES: Dict[str, Tuple[str, ...]] = {
-	"happy": ("happy", "joy"),
-	"joy": ("happy", "joy"),
-	"angry": ("angry",),
-	"sad": ("sad", "sorrow"),
-	"sorrow": ("sad", "sorrow"),
-	"relaxed": ("relaxed", "fun"),
-	"fun": ("relaxed", "fun"),
-	"surprised": ("surprised", "surprise"),
-	"surprise": ("surprised", "surprise"),
-	"neutral": ("neutral",),
-	"aa": ("aa", "a"),
-	"a": ("aa", "a"),
-	"ih": ("ih", "i"),
-	"i": ("ih", "i"),
-	"ou": ("ou", "u"),
-	"u": ("ou", "u"),
-	"ee": ("ee", "e"),
-	"e": ("ee", "e"),
-	"oh": ("oh", "o"),
-	"o": ("oh", "o"),
-	"blink": ("blink",),
-	"blinkleft": ("blinkleft", "blink_l"),
-	"blink_l": ("blinkleft", "blink_l"),
-	"blinkright": ("blinkright", "blink_r"),
-	"blink_r": ("blinkright", "blink_r"),
-	"lookup": ("lookup",),
-	"lookdown": ("lookdown",),
-	"lookleft": ("lookleft",),
-	"lookright": ("lookright",),
+	"aa": ("aa", "a", "fcl_mth_a", "mth_a", "mouth_a", "mouthopen", "parammouthopeny"),
+	"blink": ("blink", "fcl_eye_close", "eye_close", "eyeclosed", "eyesclosed", "parameyelopen"),
+	"happy": ("happy", "joy", "fcl_all_joy"),
+	"angry": ("angry", "fcl_all_angry"),
+	"sad": ("sad", "sorrow", "fcl_all_sorrow"),
+	"relaxed": ("relaxed", "fun", "fcl_all_fun"),
+	"surprised": ("surprised", "surprise", "fcl_all_surprised"),
+	"neutral": ("neutral", "fcl_all_neutral"),
 }
 
 
@@ -144,15 +127,23 @@ class Quat:
 		], dtype=np.float32)
 
 	@staticmethod
-	def from_axis_angle(axis: Sequence[float], angle_rad: float) -> np.ndarray:
-		ax = np.asarray(axis, dtype=np.float32)
-		n = float(np.linalg.norm(ax))
-		if n < 1e-6:
+	def from_to(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+		n1 = float(np.linalg.norm(v_from))
+		n2 = float(np.linalg.norm(v_to))
+		if n1 < 1e-6 or n2 < 1e-6:
 			return _QID.copy()
-		ax /= n
-		s = math.sin(angle_rad * 0.5)
-		c = math.cos(angle_rad * 0.5)
-		return np.array([ax[0] * s, ax[1] * s, ax[2] * s, c], dtype=np.float32)
+		u = v_from / n1
+		v = v_to / n2
+		dot = float(np.dot(u, v))
+		if dot >= 0.99999:
+			return _QID.copy()
+		if dot <= -0.99999:
+			ortho = np.array([1.0, 0.0, 0.0], dtype=np.float32) if abs(u[0]) <= 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+			ax = np.cross(u, ortho)
+			ax /= max(1e-6, float(np.linalg.norm(ax)))
+			return np.array([ax[0], ax[1], ax[2], 0.0], dtype=np.float32)
+		c = np.cross(u, v)
+		return Quat.norm(np.array([c[0], c[1], c[2], 1.0 + dot], dtype=np.float32))
 
 	@staticmethod
 	def slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
@@ -292,7 +283,7 @@ class VrmParser:
 		return np.array([
 			[(1.0 - 2.0 * (yy + zz)) * sx, 2.0 * (xy - wz) * sy, 2.0 * (xz + wy) * sz, t[0]],
 			[2.0 * (xy + wz) * sx, (1.0 - 2.0 * (xx + zz)) * sy, 2.0 * (yz - wx) * sz, t[1]],
-			[2.0 * (xz - wy) * sx, 2.0 * (yz + wx) * sz, (1.0 - 2.0 * (xx + yy)) * sz, t[2]],
+			[2.0 * (xz - wy) * sx, 2.0 * (yz + wx) * sy, (1.0 - 2.0 * (xx + yy)) * sz, t[2]],
 			[0.0, 0.0, 0.0, 1.0]
 		], dtype=np.float32)
 
@@ -365,7 +356,7 @@ uniform float u_outline_width;
 uniform sampler2D u_morph_tex;
 uniform int u_num_morphs;
 uniform int u_morph_tex_width;
-uniform float u_morph_weights[64];
+uniform float u_morph_weights[16];
 
 out vec3 v_normal;
 out vec2 v_uv;
@@ -505,13 +496,12 @@ FRAGMENT_SHADER = DEFAULT_FRAGMENT_SHADER
 class VrmShaderManager:
 	BUILTIN_UNIFORM_NAMES = (
 		"u_mvp", "u_model", "u_node_mat", "u_bone_tex", "u_bone_tex_2d", "u_num_bones",
-		"u_has_skin", "u_use_bone_tex_2d", "u_mouth_weight", "u_blink_weight",
+		"u_has_skin", "u_use_bone_tex_2d",
 		"u_tex", "u_has_tex", "u_base_color", "u_alpha_mode", "u_alpha_cutoff",
 		"u_is_outline", "u_outline_width", "u_outline_color", "u_outline_tint_albedo",
-		"u_morph_tex", "u_num_morphs", "u_morph_tex_width", "u_morph_weights",
+		"u_morph_tex", "u_num_morphs", "u_morph_tex_width", "u_morph_weights", "u_morph_weights[0]",
 		"u_light_dir", "u_light_color", "u_ambient_color", "u_shadow_tint",
-		"u_shadow_threshold", "u_shadow_softness", "u_rim_color", "u_rim_strength",
-		"u_rim_power", "u_time", "u_resolution"
+		"u_shadow_threshold", "u_shadow_softness", "u_rim_color", "u_rim_strength", "u_rim_power",
 	)
 	UNIFORM_NAMES = BUILTIN_UNIFORM_NAMES
 
@@ -520,7 +510,6 @@ class VrmShaderManager:
 		self.vertex_src: str = vertex_src if vertex_src is not None else VERTEX_SHADER
 		self.fragment_src: str = fragment_src if fragment_src is not None else FRAGMENT_SHADER
 		self.uniforms: Dict[str, int] = {}
-		self._custom_loc_cache: Dict[str, int] = {}
 
 	def compile(self, vertex_src: Optional[str] = None, fragment_src: Optional[str] = None) -> int:
 		if compileProgram is None or GL is None:
@@ -539,48 +528,136 @@ class VrmShaderManager:
 		self.vertex_src = v_src
 		self.fragment_src = f_src
 		self.uniforms = {n: GL.glGetUniformLocation(self.program, n) for n in self.BUILTIN_UNIFORM_NAMES}
-		self._custom_loc_cache.clear()
+		if self.uniforms.get("u_morph_weights", -1) < 0 and self.uniforms.get("u_morph_weights[0]", -1) >= 0:
+			self.uniforms["u_morph_weights"] = self.uniforms["u_morph_weights[0]"]
 		return self.program
-
-	def compile_from_files(self, vertex_path: Optional[str] = None, fragment_path: Optional[str] = None) -> int:
-		v_src = None
-		f_src = None
-		if vertex_path is not None:
-			with open(vertex_path, "r", encoding="utf-8") as vf:
-				v_src = vf.read()
-		if fragment_path is not None:
-			with open(fragment_path, "r", encoding="utf-8") as ff:
-				f_src = ff.read()
-		return self.compile(vertex_src=v_src, fragment_src=f_src)
-
-	def get_uniform_location(self, name: str) -> int:
-		if name in self.uniforms:
-			return self.uniforms[name]
-		if name in self._custom_loc_cache:
-			return self._custom_loc_cache[name]
-		if self.program is None or GL is None:
-			return -1
-		loc = GL.glGetUniformLocation(self.program, name)
-		self._custom_loc_cache[name] = loc
-		return loc
 
 	def release(self):
 		if self.program and GL is not None:
 			_try(GL.glDeleteProgram, self.program)
 		self.program = None
 		self.uniforms.clear()
-		self._custom_loc_cache.clear()
 
 
 # =============================================================================
-# 5. CORE VRM MODEL ENGINE
+# 5. SIMPLE MOUTH OPEN/CLOSE LOOP & BLINK CONTROLLER
+# =============================================================================
+
+class _SimpleMouthAndBlink:
+	"""
+	Minimalist, rock-solid controller for just two things:
+	  1. Simple natural blinking (auto_blink -> single 'blink' morph weight 0..1)
+	  2. Simple open/close mouth loop (SetSpeakingMouth -> single 'aa' morph weight 0..1)
+	"""
+
+	def __init__(self):
+		# Blink state
+		self.auto_blink: bool = True
+		self._blink_timer: float = 2.5
+		self._blink_t: float = 0.0
+		self._blink_phase: str = "idle"  # "idle" | "closing" | "hold" | "opening"
+		self.blink_weight: float = 0.0
+
+		# Mouth open/close loop state
+		self.speaking: bool = False
+		self._cycle_t: float = 0.0
+		self._cycle_dur: float = 0.24
+		self._cycle_peak: float = 0.65
+		self._manual_mouth: float = 0.0
+		self.mouth_weight: float = 0.0
+
+	def reset(self):
+		self._blink_timer = 2.2
+		self._blink_t = 0.0
+		self._blink_phase = "idle"
+		self.blink_weight = 0.0
+		self.speaking = False
+		self._cycle_t = 0.0
+		self._cycle_dur = 0.24
+		self._cycle_peak = 0.65
+		self._manual_mouth = 0.0
+		self.mouth_weight = 0.0
+
+	def set_speaking(self, active: bool):
+		active = bool(active)
+		if active and not self.speaking:
+			self._cycle_t = 0.0
+			self._next_mouth_cycle()
+		elif not active:
+			self._manual_mouth = 0.0
+		self.speaking = active
+
+	def set_mouth_open(self, amount: float):
+		self.speaking = False
+		self._manual_mouth = max(0.0, min(1.0, float(amount)))
+
+	def _next_mouth_cycle(self):
+		# Occasional natural pause between words, otherwise smooth open -> close cycle
+		if random.random() < 0.20:
+			self._cycle_dur = random.uniform(0.11, 0.18)
+			self._cycle_peak = 0.0
+		else:
+			self._cycle_dur = random.uniform(0.18, 0.30)
+			self._cycle_peak = random.uniform(0.45, 0.80)
+
+	def step(self, dt: float) -> Tuple[float, float]:
+		# --- 1. Simple Blink ---
+		if self.auto_blink:
+			if self._blink_phase == "idle":
+				self._blink_timer -= dt
+				if self._blink_timer <= 0.0:
+					self._blink_phase = "closing"
+					self._blink_t = 0.0
+			elif self._blink_phase == "closing":
+				self._blink_t += dt
+				u = min(1.0, self._blink_t / 0.065)
+				self.blink_weight = u * u * (3.0 - 2.0 * u)
+				if u >= 1.0:
+					self._blink_phase = "hold"
+					self._blink_t = 0.0
+			elif self._blink_phase == "hold":
+				self._blink_t += dt
+				self.blink_weight = 1.0
+				if self._blink_t >= 0.035:
+					self._blink_phase = "opening"
+					self._blink_t = 0.0
+			elif self._blink_phase == "opening":
+				self._blink_t += dt
+				u = min(1.0, self._blink_t / 0.095)
+				self.blink_weight = 1.0 - (u * u * (3.0 - 2.0 * u))
+				if u >= 1.0:
+					self.blink_weight = 0.0
+					self._blink_phase = "idle"
+					self._blink_timer = random.uniform(2.6, 5.2)
+		else:
+			self._blink_phase = "idle"
+			self.blink_weight = 0.0
+
+		# --- 2. Simple Open -> Close Mouth Loop ---
+		if self.speaking:
+			self._cycle_t += dt
+			if self._cycle_t >= self._cycle_dur:
+				self._cycle_t = 0.0
+				self._next_mouth_cycle()
+			p = min(1.0, self._cycle_t / max(1e-4, self._cycle_dur))
+			# Raised cosine curve: 0 -> peak -> 0 smoothly
+			target_mouth = self._cycle_peak * (0.5 - 0.5 * math.cos(2.0 * math.pi * p))
+		else:
+			target_mouth = self._manual_mouth
+
+		smooth = 1.0 - math.exp(-dt * 26.0)
+		self.mouth_weight += (target_mouth - self.mouth_weight) * smooth
+		if abs(target_mouth - self.mouth_weight) < 0.002:
+			self.mouth_weight = target_mouth
+
+		return self.blink_weight, self.mouth_weight
+
+
+# =============================================================================
+# 6. CORE VRM MODEL ENGINE
 # =============================================================================
 
 class VRMModel:
-	"""
-	Core 3D Avatar Model Engine with Verlet-based SpringBone physics.
-	"""
-
 	def __init__(
 		self,
 		vrm_path: Optional[str] = None,
@@ -600,6 +677,7 @@ class VRMModel:
 		self.rest_gp: List[np.ndarray] = []
 		self.skins: List[Any] = []
 		self.spring_chains: List[Dict[str, Any]] = []
+		self.spring_colliders: List[Dict[str, Any]] = []
 
 		self.draw_calls: List[Any] = []
 		self._vaos: List[int] = []
@@ -610,7 +688,6 @@ class VRMModel:
 		self._use_bone_tex_2d: bool = False
 
 		self.shader_mgr: VrmShaderManager = VrmShaderManager(vertex_src=vertex_src, fragment_src=fragment_src)
-		self._custom_uniforms: Dict[str, Any] = {}
 		self.on_before_draw: Optional[Callable[["VRMModel"], None]] = None
 		self.on_after_draw: Optional[Callable[["VRMModel"], None]] = None
 
@@ -629,44 +706,34 @@ class VRMModel:
 		self.outline_color: Tuple[float, float, float] = (0.22, 0.14, 0.32)
 		self.outline_tint_albedo: bool = True
 
+		# Simple mouth & blink controller + optional expressions
+		self._face: _SimpleMouthAndBlink = _SimpleMouthAndBlink()
 		self._expressions: Dict[str, Dict[str, Any]] = {}
 		self._expr_canonical: Dict[str, str] = {}
 		self._expr_weights: Dict[str, float] = {}
 		self._expr_targets: Dict[str, float] = {}
 		self._expr_fade_speed: Dict[str, float] = {}
-		self._mesh_morph_slots: Dict[int, int] = {}
 		self._mesh_morph_weights: Dict[int, np.ndarray] = {}
-		self._lip_sync_vowels: Dict[str, float] = {}
 
 		self.clips: List[Dict[str, Any]] = []
 		self.clip_idx: int = 0
 		self.clip_elapsed: float = 0.0
 		self.blend_duration: float = 0.35
 		self.blend_time: float = 0.0
-		self.prev_pose: Optional[Any] = None
+		self.prev_pose: Optional[Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]] = None
 		self.anim_enabled: bool = True
 		self.anim_paused: bool = False
 		self.anim_speed: float = 1.0
 		self.auto_cycle: bool = False
 		self._current_clip_loop: bool = True
 		self._return_to_idle_on_end: bool = True
+		self._clip_ended_fired: bool = False
 		self.on_clip_end: Optional[Callable[["VRMModel", str], None]] = None
 
 		self.head_following: bool = _GLOBAL_HEAD_FOLLOWING
-		self.auto_blink: bool = True
 		self.auto_breath: bool = True
 		self.breath_intensity: float = 1.0
-		self.mouth_weight: float = 0.0
-		self.blink_weight: float = 0.0
-		self._mouth_target: float = 0.0
-		self._speaking_mouth_active: bool = False
-		self._speaking_phase: float = 0.0
-		self._speaking_blend: float = 0.0
-		self._speaking_cycle_sec: float = 0.22
-
-		self._bone_rot_overrides: Dict[str, Tuple[np.ndarray, bool]] = {}
-		self._bone_trans_overrides: Dict[str, Tuple[np.ndarray, bool]] = {}
-		self._look_at_target: Optional[np.ndarray] = None
+		self.spring_enabled: bool = True
 
 		self.cur_yaw: float = 0.0
 		self.cur_pitch: float = 0.0
@@ -699,6 +766,26 @@ class VRMModel:
 		if vrm_path:
 			self.LoadModel(vrm_path)
 
+	@property
+	def auto_blink(self) -> bool:
+		return self._face.auto_blink
+
+	@auto_blink.setter
+	def auto_blink(self, value: bool):
+		self._face.auto_blink = bool(value)
+
+	@property
+	def mouth_weight(self) -> float:
+		return self._face.mouth_weight
+
+	@mouth_weight.setter
+	def mouth_weight(self, value: float):
+		self._face.set_mouth_open(value)
+
+	@property
+	def blink_weight(self) -> float:
+		return self._face.blink_weight
+
 	def __enter__(self) -> "VRMModel":
 		return self
 
@@ -706,11 +793,35 @@ class VRMModel:
 		self.Release()
 		return False
 
+	def _get_model_matrix(self) -> np.ndarray:
+		cy, sy = math.cos(self.yaw), math.sin(self.yaw)
+		cp, sp = math.cos(self.pitch), math.sin(self.pitch)
+		px, py = self.pan_x, self.pan_y
+		rot_y = np.array([
+			[cy, 0.0, sy, 0.0],
+			[0.0, 1.0, 0.0, 0.0],
+			[-sy, 0.0, cy, 0.0],
+			[0.0, 0.0, 0.0, 1.0],
+		], dtype=np.float32)
+		rot_x = np.array([
+			[1.0, 0.0, 0.0, 0.0],
+			[0.0, cp, -sp, 0.0],
+			[0.0, sp, cp, 0.0],
+			[0.0, 0.0, 0.0, 1.0],
+		], dtype=np.float32)
+		m = rot_y @ rot_x
+		m[0, 3] = px
+		m[1, 3] = py
+		return m
+
 	def _finalize_model_load(self, gltf: Dict[str, Any], blob: bytes, source_label: str, discover_dir: Optional[str] = None):
 		if self.shader_mgr.program is None:
+			if GL is None:
+				raise RuntimeError("PyOpenGL/OpenGL context unavailable")
 			self.shader_mgr.compile()
 		self._init_bone_buffers()
 		self._load_vrm_geometry_from_gltf(gltf, blob)
+		self._parse_vrm_spring_bones(gltf)
 		self.current_model_path = source_label
 		self.yaw = (math.pi if self.is_vrm0 else 0.0) + math.radians(-10)
 		self.pitch_sign = 1.0 if self.is_vrm0 else -1.0
@@ -729,170 +840,9 @@ class VRMModel:
 		self._finalize_model_load(gltf, blob, filepath, discover_dir=vd)
 		return True
 
-	def LoadModelFromBytes(
-		self,
-		data: bytes,
-		source_name: str = "memory.vrm",
-		discover_dir: Optional[str] = None,
-	) -> bool:
-		if not data:
-			return False
-		self.Release(release_shader=False)
-		gltf, blob = VrmParser.read_glb_bytes(data, source_label=source_name)
-		self._finalize_model_load(gltf, blob, source_name, discover_dir=discover_dir)
-		return True
-
-	def LoadModelJson(self, filepath: str) -> bool:
-		return self.LoadModel(filepath)
-
-	def SetShaders(
-		self,
-		vertex_src: Optional[str] = None,
-		fragment_src: Optional[str] = None,
-		vertex_path: Optional[str] = None,
-		fragment_path: Optional[str] = None,
-	) -> bool:
-		if vertex_path is not None or fragment_path is not None:
-			if GL is not None:
-				self.shader_mgr.compile_from_files(vertex_path=vertex_path, fragment_path=fragment_path)
-			else:
-				if vertex_path is not None:
-					with open(vertex_path, "r", encoding="utf-8") as vf:
-						self.shader_mgr.vertex_src = vf.read()
-				if fragment_path is not None:
-					with open(fragment_path, "r", encoding="utf-8") as ff:
-						self.shader_mgr.fragment_src = ff.read()
-			return True
-
-		if GL is not None:
-			self.shader_mgr.compile(vertex_src=vertex_src, fragment_src=fragment_src)
-		else:
-			if vertex_src is not None:
-				self.shader_mgr.vertex_src = vertex_src
-			if fragment_src is not None:
-				self.shader_mgr.fragment_src = fragment_src
-		return True
-
-	def ResetShaders(self) -> bool:
-		return self.SetShaders(vertex_src=DEFAULT_VERTEX_SHADER, fragment_src=DEFAULT_FRAGMENT_SHADER)
-
-	def SetLighting(
-		self,
-		direction: Optional[Sequence[float]] = None,
-		color: Optional[Sequence[float]] = None,
-		ambient: Optional[Sequence[float]] = None,
-		shadow_tint: Optional[Sequence[float]] = None,
-		shadow_threshold: Optional[float] = None,
-		shadow_softness: Optional[float] = None,
-		rim_color: Optional[Sequence[float]] = None,
-		rim_strength: Optional[float] = None,
-		rim_power: Optional[float] = None,
-	):
-		if direction is not None:
-			self.light_dir = (float(direction[0]), float(direction[1]), float(direction[2]))
-		if color is not None:
-			self.light_color = (float(color[0]), float(color[1]), float(color[2]))
-		if ambient is not None:
-			self.ambient_color = (float(ambient[0]), float(ambient[1]), float(ambient[2]))
-		if shadow_tint is not None:
-			self.shadow_tint = (float(shadow_tint[0]), float(shadow_tint[1]), float(shadow_tint[2]))
-		if shadow_threshold is not None:
-			self.shadow_threshold = float(shadow_threshold)
-		if shadow_softness is not None:
-			self.shadow_softness = float(shadow_softness)
-		if rim_color is not None:
-			self.rim_color = (float(rim_color[0]), float(rim_color[1]), float(rim_color[2]))
-		if rim_strength is not None:
-			self.rim_strength = float(rim_strength)
-		if rim_power is not None:
-			self.rim_power = float(rim_power)
-
-	def SetOutline(
-		self,
-		enabled: bool = True,
-		width: Optional[float] = None,
-		color: Optional[Sequence[float]] = None,
-		tint_with_albedo: Optional[bool] = None,
-	):
-		self.outline_enabled = bool(enabled)
-		if width is not None:
-			self.outline_width = max(0.0, float(width))
-		if color is not None:
-			self.outline_color = (float(color[0]), float(color[1]), float(color[2]))
-		if tint_with_albedo is not None:
-			self.outline_tint_albedo = bool(tint_with_albedo)
-
-	def SetCustomUniform(self, name: str, value: Any):
-		self._custom_uniforms[str(name)] = value
-
-	def RemoveCustomUniform(self, name: str):
-		self._custom_uniforms.pop(str(name), None)
-
-	def ClearCustomUniforms(self):
-		self._custom_uniforms.clear()
-
-	def SetRenderHooks(
-		self,
-		on_before_draw: Optional[Callable[["VRMModel"], None]] = None,
-		on_after_draw: Optional[Callable[["VRMModel"], None]] = None,
-	):
-		self.on_before_draw = on_before_draw
-		self.on_after_draw = on_after_draw
-
-	def _upload_custom_uniforms(self):
-		if GL is None or self.shader_mgr.program is None:
-			return
-		for name, val in self._custom_uniforms.items():
-			loc = self.shader_mgr.get_uniform_location(name)
-			if loc < 0:
-				continue
-			if isinstance(val, bool):
-				GL.glUniform1i(loc, int(val))
-			elif isinstance(val, int):
-				GL.glUniform1i(loc, val)
-			elif isinstance(val, float):
-				GL.glUniform1f(loc, val)
-			elif isinstance(val, np.ndarray):
-				if val.shape == (4, 4):
-					GL.glUniformMatrix4fv(loc, 1, GL.GL_TRUE, val.astype(np.float32, copy=False))
-				elif val.shape == (3, 3):
-					GL.glUniformMatrix3fv(loc, 1, GL.GL_TRUE, val.astype(np.float32, copy=False))
-				else:
-					flat = val.astype(np.float32).ravel()
-					if len(flat) == 1:
-						GL.glUniform1f(loc, float(flat[0]))
-					elif len(flat) == 2:
-						GL.glUniform2f(loc, float(flat[0]), float(flat[1]))
-					elif len(flat) == 3:
-						GL.glUniform3f(loc, float(flat[0]), float(flat[1]), float(flat[2]))
-					elif len(flat) == 4:
-						GL.glUniform4f(loc, float(flat[0]), float(flat[1]), float(flat[2]), float(flat[3]))
-			elif isinstance(val, (tuple, list)):
-				if len(val) == 1:
-					GL.glUniform1f(loc, float(val[0]))
-				elif len(val) == 2:
-					GL.glUniform2f(loc, float(val[0]), float(val[1]))
-				elif len(val) == 3:
-					GL.glUniform3f(loc, float(val[0]), float(val[1]), float(val[2]))
-				elif len(val) == 4:
-					GL.glUniform4f(loc, float(val[0]), float(val[1]), float(val[2]), float(val[3]))
-
 	def Resize(self, width: int, height: int):
 		self.viewport_w = max(1, int(width))
 		self.viewport_h = max(1, int(height))
-
-	def SetScale(self, scale: float):
-		self.scale = max(0.4, min(6.0, float(scale)))
-
-	def SetOffset(self, x: float, y: float):
-		self.pan_x = float(x)
-		self.pan_y = float(y)
-
-	def SetYaw(self, yaw_radians: float):
-		self.yaw = float(yaw_radians)
-
-	def SetPitch(self, pitch_radians: float):
-		self.pitch = float(pitch_radians)
 
 	def SetCamera(
 		self,
@@ -940,24 +890,16 @@ class VRMModel:
 		for alias in _EXPRESSION_ALIASES.get(key, ()):
 			if alias in self._expr_canonical:
 				return self._expr_canonical[alias]
+		for canon_key, orig_name in self._expr_canonical.items():
+			if canon_key.endswith("_" + key) or canon_key.endswith("." + key):
+				return orig_name
 		return None
-
-	def GetExpressions(self) -> List[str]:
-		return list(self._expressions.keys())
-
-	def GetExpression(self, name: str) -> float:
-		canon = self._resolve_expression_name(name)
-		if canon is None:
-			return 0.0
-		return float(self._expr_weights.get(canon, 0.0))
 
 	def SetExpression(self, name: str, weight: float, duration: float = 0.0) -> bool:
 		canon = self._resolve_expression_name(name)
 		if canon is None:
 			return False
 		w = max(0.0, min(1.0, float(weight)))
-		if self._expressions[canon].get("isBinary", False):
-			w = 1.0 if w >= 0.5 else 0.0
 		self._expr_targets[canon] = w
 		if duration <= 1e-4:
 			self._expr_weights[canon] = w
@@ -966,29 +908,25 @@ class VRMModel:
 			self._expr_fade_speed[canon] = 1.0 / float(duration)
 		return True
 
-	def ResetExpressions(self, duration: float = 0.15):
-		for canon in list(self._expressions.keys()):
-			self._expr_targets[canon] = 0.0
-			if duration <= 1e-4:
-				self._expr_weights[canon] = 0.0
-				self._expr_fade_speed[canon] = 0.0
-			else:
-				self._expr_fade_speed[canon] = 1.0 / float(duration)
-
+	# Simple Mouth & Blink Controls
 	def SetMouthOpen(self, value: float):
-		self._speaking_mouth_active = False
-		self._mouth_target = max(0.0, min(1.0, float(value)))
+		"""Manually open mouth to `value` in [0.0, 1.0]."""
+		self._face.set_mouth_open(value)
 
-	def SetLipSync(self, vowels: Dict[str, float]):
-		self._lip_sync_vowels = {
-			str(k).strip().lower(): max(0.0, min(1.0, float(v)))
-			for k, v in vowels.items()
-		}
+	def OpenMouth(self, amount: float = 0.7):
+		"""Convenience helper to open the mouth."""
+		self._face.set_mouth_open(amount)
 
-	def ClearLipSync(self):
-		self._lip_sync_vowels.clear()
+	def CloseMouth(self):
+		"""Convenience helper to close the mouth."""
+		self._face.set_mouth_open(0.0)
+
+	def SetSpeakingMouth(self, active: bool):
+		"""Start or stop a natural open -> close mouth loop."""
+		self._face.set_speaking(active)
 
 	def SetAutoBlink(self, enable: bool):
+		"""Enable or disable simple periodic blinking."""
 		self.auto_blink = bool(enable)
 
 	def SetAutoBreath(self, enable: bool):
@@ -1000,114 +938,15 @@ class VRMModel:
 	def SetHeadFollowing(self, enable: bool):
 		self.head_following = bool(enable)
 
-	def SetParamById(self, param_id: str, value: float, weight: float = 1.0):
-		pid = str(param_id).lower()
-		val = float(value) * float(weight)
-		if "mouth" in pid or pid in ("parammouthopeny", "parammouthform"):
-			self._mouth_target = max(0.0, min(1.0, val))
-		else:
-			self.SetExpression(param_id, val)
-
-	def SetParameterValue(self, param_id: str, value: float, weight: float = 1.0):
-		self.SetParamById(param_id, value, weight)
-
-	def SetSaveParamById(self, param_id: str, value: float, weight: float = 1.0):
-		self.SetParamById(param_id, value, weight)
-
-	def SetSpeakingMouth(self, active: bool):
-		was = self._speaking_mouth_active
-		self._speaking_mouth_active = bool(active)
-		if self._speaking_mouth_active and not was:
-			self._speaking_phase = self._speaking_blend = 0.0
-		elif not self._speaking_mouth_active and was:
-			self._mouth_target = 0.0
-
-	def GetBoneNames(self) -> List[str]:
-		return list(self.bone_map.keys())
-
-	def GetNodeNames(self) -> List[str]:
-		return [nd.get("name", f"node_{i}") for i, nd in enumerate(self.nodes)]
-
-	def _get_model_matrix(self) -> np.ndarray:
-		cy, sy = math.cos(self.yaw), math.sin(self.yaw)
-		cp, sp = math.cos(self.pitch), math.sin(self.pitch)
-		px, py = self.pan_x, self.pan_y
-		rot_y = np.array([
-			[cy, 0.0, sy, 0.0],
-			[0.0, 1.0, 0.0, 0.0],
-			[-sy, 0.0, cy, 0.0],
-			[0.0, 0.0, 0.0, 1.0],
-		], dtype=np.float32)
-		rot_x = np.array([
-			[1.0, 0.0, 0.0, 0.0],
-			[0.0, cp, -sp, 0.0],
-			[0.0, sp, cp, 0.0],
-			[0.0, 0.0, 0.0, 1.0],
-		], dtype=np.float32)
-		m = rot_y @ rot_x
-		m[0, 3] = px
-		m[1, 3] = py
-		return m
-
-	def GetBoneWorldPosition(self, bone_name: str) -> Optional[np.ndarray]:
-		ni = self.bone_map.get(bone_name)
-		if ni is None or ni >= len(self.global_mats) or self.global_mats[ni] is None:
-			return None
-		local_pos = np.ones(4, dtype=np.float32)
-		local_pos[:3] = self.global_mats[ni][:3, 3]
-		world_pos = self._get_model_matrix() @ local_pos
-		return world_pos[:3].copy()
-
-	def SetBoneRotation(
-		self,
-		bone_name: str,
-		rotation: Sequence[float],
-		additive: bool = True,
-		is_degrees: bool = False,
-	) -> bool:
-		if bone_name not in self.bone_map:
-			return False
-		vals = [float(v) for v in rotation]
-		if len(vals) == 3:
-			if is_degrees:
-				vals = [math.radians(v) for v in vals]
-			q = Quat.euler(vals[0], vals[1], vals[2])
-		elif len(vals) == 4:
-			q = Quat.norm(np.array(vals, dtype=np.float32))
-		else:
-			raise ValueError("rotation must be 3 Euler angles or 4 quaternion components")
-		self._bone_rot_overrides[bone_name] = (q, bool(additive))
-		return True
-
-	def SetBoneTranslation(
-		self,
-		bone_name: str,
-		offset: Sequence[float],
-		additive: bool = True,
-	) -> bool:
-		if bone_name not in self.bone_map:
-			return False
-		v = np.array([float(offset[0]), float(offset[1]), float(offset[2])], dtype=np.float32)
-		self._bone_trans_overrides[bone_name] = (v, bool(additive))
-		return True
-
-	def ClearBoneOverride(self, bone_name: str):
-		self._bone_rot_overrides.pop(bone_name, None)
-		self._bone_trans_overrides.pop(bone_name, None)
-
-	def ClearBoneOverrides(self):
-		self._bone_rot_overrides.clear()
-		self._bone_trans_overrides.clear()
-
-	def LookAt(self, world_pos: Sequence[float]):
-		self._look_at_target = np.array([float(world_pos[0]), float(world_pos[1]), float(world_pos[2])], dtype=np.float32)
-
-	def ClearLookAt(self):
-		self._look_at_target = None
+	def SetOutline(self, enabled: bool = True, **kwargs):
+		self.outline_enabled = bool(enabled)
+		if "width" in kwargs:
+			self.outline_width = max(0.0, float(kwargs["width"]))
+		if "color" in kwargs:
+			c = kwargs["color"]
+			self.outline_color = (float(c[0]), float(c[1]), float(c[2]))
 
 	def Drag(self, x: float, y: float):
-		if self._look_at_target is not None:
-			return
 		if not self.head_following:
 			self.target_yaw = 0.0
 			self.target_pitch = 0.0
@@ -1131,95 +970,7 @@ class VRMModel:
 		except Exception:
 			return False
 
-	def LoadVRMAFromBytes(self, data: bytes, clip_name: str = "custom.vrma") -> bool:
-		if not data:
-			return False
-		try:
-			gltf, blob = VrmParser.read_glb_bytes(data, source_label=clip_name)
-			self._load_vrma_from_gltf(gltf, blob, clip_name)
-			return True
-		except Exception:
-			return False
-
-	def UnloadVRMA(self, clip_name: str) -> bool:
-		target = clip_name.lower().strip()
-		before = len(self.clips)
-		self.clips = [c for c in self.clips if c["name"].lower() != target]
-		if self.clip_idx >= len(self.clips):
-			self.clip_idx = 0
-			self.clip_elapsed = 0.0
-		return len(self.clips) < before
-
-	def ClearClips(self):
-		self.clips.clear()
-		self.clip_idx = 0
-		self.clip_elapsed = 0.0
-		self.prev_pose = None
-		self.blend_time = 0.0
-
-	def GetClipNames(self) -> List[str]:
-		return [c["name"] for c in self.clips]
-
-	def GetCurrentClip(self) -> Optional[str]:
-		if not self.clips or self.clip_idx >= len(self.clips):
-			return None
-		return self.clips[self.clip_idx]["name"]
-
-	def GetClipDuration(self, clip_name: Optional[str] = None) -> float:
-		if not self.clips:
-			return 0.0
-		if clip_name is None:
-			return float(self.clips[self.clip_idx]["dur"])
-		target = clip_name.lower().strip()
-		for c in self.clips:
-			if c["name"].lower() == target:
-				return float(c["dur"])
-		return 0.0
-
-	def GetClipProgress(self) -> float:
-		if not self.clips:
-			return 0.0
-		dur = self.clips[self.clip_idx]["dur"]
-		if dur <= 1e-6:
-			return 0.0
-		return max(0.0, min(1.0, self.clip_elapsed / dur))
-
-	def SetAnimationSpeed(self, speed: float):
-		self.anim_speed = max(0.0, min(10.0, float(speed)))
-
-	def PauseAnimation(self, paused: bool = True):
-		self.anim_paused = bool(paused)
-
-	def ResumeAnimation(self):
-		self.anim_paused = False
-
-	def IsAnimationPaused(self) -> bool:
-		return self.anim_paused
-
-	def SetBlendDuration(self, seconds: float):
-		self.blend_duration = max(0.0, min(5.0, float(seconds)))
-
-	def SetClipEndCallback(self, callback: Optional[Callable[["VRMModel", str], None]]):
-		self.on_clip_end = callback
-
-	def StartMotion(self, group: str, index: Optional[int] = None, priority: int = 3) -> bool:
-		return self.PlayClip(group)
-
-	def StartRandomMotion(self, group: str, priority: int = 3) -> bool:
-		return self.PlayClip(group)
-
-	def StopAllMotions(self):
-		self._speaking_mouth_active = False
-		self._mouth_target = 0.0
-		self.PlayClip("Idle.vrma", loop=True)
-
-	def PlayClip(
-		self,
-		clip_name: str,
-		loop: Optional[bool] = None,
-		blend_duration: Optional[float] = None,
-		return_to_idle: bool = True,
-	) -> bool:
+	def PlayClip(self, clip_name: str, loop: Optional[bool] = None, blend_duration: Optional[float] = None) -> bool:
 		target = clip_name.lower().split("#")[0].strip()
 		for i, c in enumerate(self.clips):
 			cn = c["name"].lower().split("#")[0].strip()
@@ -1228,9 +979,6 @@ class VRMModel:
 					self._current_clip_loop = cn.startswith("idle") or self.auto_cycle
 				else:
 					self._current_clip_loop = bool(loop)
-				self._return_to_idle_on_end = bool(return_to_idle)
-				if i == self.clip_idx and target.startswith("idle"):
-					return True
 				self._switch_clip(i, blend_duration=blend_duration)
 				return True
 		return False
@@ -1242,15 +990,20 @@ class VRMModel:
 		py = max(0, min(self.viewport_h - 1, self.viewport_h - 1 - int(y)))
 		try:
 			rgba = GL.glReadPixels(px, py, 1, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
-			alpha = rgba[3] if isinstance(rgba, (bytes, bytearray)) else int(np.asarray(rgba).ravel()[3])
+			arr = rgba if isinstance(rgba, (bytes, bytearray)) else np.asarray(rgba).ravel()
+			r, g, b, a = arr[0], arr[1], arr[2], arr[3]
 		except Exception:
-			alpha = 255
-		hit = alpha > 10
+			return [] if return_all else False
+		is_background = (abs(int(r) - 35) < 5 and abs(int(g) - 35) < 5 and abs(int(b) - 46) < 5) or (a < 10)
+		hit = not is_background
 		if return_all:
 			return ["HitPartBody"] if hit else []
 		return hit
 
-	def _update_expressions_and_morphs(self, dt: float):
+	# =========================================================================
+	# SIMPLE FACE EVALUATION (BLINK + OPEN/CLOSE MOUTH ONLY)
+	# =========================================================================
+	def _evaluate_face(self, dt: float):
 		for canon, tgt in self._expr_targets.items():
 			cur = self._expr_weights.get(canon, 0.0)
 			speed = self._expr_fade_speed.get(canon, 0.0)
@@ -1258,43 +1011,25 @@ class VRMModel:
 				self._expr_weights[canon] = tgt
 			else:
 				step = speed * dt
-				if tgt > cur:
-					self._expr_weights[canon] = min(tgt, cur + step)
-				else:
-					self._expr_weights[canon] = max(tgt, cur - step)
+				self._expr_weights[canon] = min(tgt, cur + step) if tgt > cur else max(tgt, cur - step)
 
-		block_blink = False
-		block_mouth = False
-		for canon, w in self._expr_weights.items():
-			if w > 0.05:
-				meta = self._expressions.get(canon, {})
-				if meta.get("overrideBlink") == "block" or canon in ("blink", "blinkleft", "blinkright"):
-					block_blink = True
-				if meta.get("overrideMouth") == "block":
-					block_mouth = True
+		blink_w, mouth_w = self._face.step(dt)
 
 		effective: Dict[str, float] = dict(self._expr_weights)
 
-		if not block_blink and self.blink_weight > 1e-4:
-			if "blink" in self._expressions:
-				effective["blink"] = max(effective.get("blink", 0.0), self.blink_weight)
-			else:
-				for side in ("blinkleft", "blinkright"):
-					if side in self._expressions:
-						effective[side] = max(effective.get(side, 0.0), self.blink_weight)
+		# Simple blink channel
+		if blink_w > 1e-4:
+			b_canon = self._resolve_expression_name("blink")
+			if b_canon:
+				effective[b_canon] = max(effective.get(b_canon, 0.0), blink_w)
 
-		if not block_mouth:
-			if self._lip_sync_vowels:
-				for vname, vw in self._lip_sync_vowels.items():
-					canon = self._resolve_expression_name(vname)
-					if canon is not None:
-						effective[canon] = max(effective.get(canon, 0.0), vw)
-			elif self.mouth_weight > 1e-4:
-				mouth_canon = self._resolve_expression_name("aa") or self._resolve_expression_name("oh")
-				if mouth_canon is not None:
-					effective[mouth_canon] = max(effective.get(mouth_canon, 0.0), self.mouth_weight)
+		# Simple open/close mouth channel
+		if mouth_w > 1e-4:
+			m_canon = self._resolve_expression_name("aa")
+			if m_canon:
+				effective[m_canon] = max(effective.get(m_canon, 0.0), mouth_w)
 
-		for m_idx, arr in self._mesh_morph_weights.items():
+		for arr in self._mesh_morph_weights.values():
 			arr.fill(0.0)
 
 		for canon, w in effective.items():
@@ -1306,7 +1041,7 @@ class VRMModel:
 			for m_idx, slot_idx, bind_w in meta["slots"]:
 				arr = self._mesh_morph_weights.get(m_idx)
 				if arr is not None and 0 <= slot_idx < len(arr):
-					arr[slot_idx] = min(2.0, arr[slot_idx] + w * bind_w)
+					arr[slot_idx] = max(arr[slot_idx], w * bind_w)
 
 	def Update(self, dt: Optional[float] = None):
 		now = time.monotonic()
@@ -1315,52 +1050,20 @@ class VRMModel:
 		self._last_update_t = now
 		elapsed = time.time() - self._start_time
 
-		if self._speaking_mouth_active:
-			self._speaking_phase = (self._speaking_phase + dt * (2.0 * math.pi / self._speaking_cycle_sec)) % (2.0 * math.pi)
-			self._speaking_blend = min(1.0, self._speaking_blend + dt * 24.0)
-			val = 0.5 * (1.0 - math.cos(self._speaking_phase))
-			self.mouth_weight += (val - self.mouth_weight) * self._speaking_blend
-		else:
-			tgt = self._mouth_target
-			self.mouth_weight += (tgt - self.mouth_weight) * (1.0 - math.exp(-dt * 32.0))
-			if abs(tgt - self.mouth_weight) < 0.002:
-				self.mouth_weight = tgt
+		self._evaluate_face(dt)
 
-		if self.auto_blink:
-			bp = elapsed % 3.8
-			self.blink_weight = math.sin((bp / 0.14) * math.pi) if bp < 0.14 else 0.0
-		else:
-			self.blink_weight = 0.0
+		tyaw = self.target_yaw if self.head_following else 0.0
+		tpitch = self.target_pitch if self.head_following else 0.0
+		head_damp = 1.0 - math.exp(-dt * 12.0)
+		self.cur_yaw += (tyaw - self.cur_yaw) * head_damp
+		self.cur_pitch += (tpitch - self.cur_pitch) * head_damp
 
-		self._update_expressions_and_morphs(dt)
-
-		if self._look_at_target is not None and self.head_following:
-			head_pos = self.GetBoneWorldPosition("head")
-			if head_pos is None:
-				head_pos = np.array([self.pan_x, 1.45 + self.pan_y, 0.0], dtype=np.float32)
-			diff = self._look_at_target - head_pos
-			cy, sy = math.cos(-self.yaw), math.sin(-self.yaw)
-			lx = cy * diff[0] + sy * diff[2]
-			lz = -sy * diff[0] + cy * diff[2]
-			ly = diff[1]
-			horiz = max(1e-4, math.hypot(lx, lz))
-			raw_yaw = math.atan2(lx, lz)
-			raw_pitch = -math.atan2(ly, horiz)
-			tyaw = max(-0.75, min(0.75, raw_yaw))
-			tpitch = max(-0.55, min(0.55, raw_pitch))
-		else:
-			tyaw = self.target_yaw if self.head_following else 0.0
-			tpitch = self.target_pitch if self.head_following else 0.0
-
-		self.skin_mats, self.global_mats = self._compute_pose(dt, tyaw, tpitch, elapsed=elapsed)
+		self.skin_mats, self.global_mats = self._compute_pose(dt, self.cur_yaw, self.cur_pitch, elapsed=elapsed)
 		self.skin_tbos = [np.ascontiguousarray(m.transpose(0, 2, 1), dtype=np.float32) for m in self.skin_mats]
 
 	def _render_primitives(self, u: Dict[str, int], is_outline_pass: bool):
 		GL.glUniform1i(u["u_is_outline"], 1 if is_outline_pass else 0)
-		if is_outline_pass:
-			GL.glCullFace(GL.GL_FRONT)
-		else:
-			GL.glCullFace(GL.GL_BACK)
+		GL.glCullFace(GL.GL_FRONT if is_outline_pass else GL.GL_BACK)
 
 		last_skin = -2
 		last_mesh = -2
@@ -1371,12 +1074,10 @@ class VRMModel:
 			if is_outline_pass and a_mode == 2:
 				continue
 
-			if is_outline_pass:
+			if is_outline_pass or not dbl:
 				GL.glEnable(GL.GL_CULL_FACE)
-			elif dbl:
-				GL.glDisable(GL.GL_CULL_FACE)
 			else:
-				GL.glEnable(GL.GL_CULL_FACE)
+				GL.glDisable(GL.GL_CULL_FACE)
 
 			GL.glDepthMask(GL.GL_FALSE if a_mode == 2 else GL.GL_TRUE)
 			GL.glUniform1i(u["u_alpha_mode"], a_mode)
@@ -1402,14 +1103,18 @@ class VRMModel:
 				GL.glUniform1i(u["u_has_skin"], 0)
 				GL.glUniformMatrix4fv(u["u_node_mat"], 1, GL.GL_TRUE, self.global_mats[n_idx])
 
+			# Bind morph texture per primitive (each primitive has its own vertex count & morph texture!)
 			if morph_tex_id and num_morphs > 0 and u.get("u_num_morphs", -1) >= 0:
 				GL.glUniform1i(u["u_num_morphs"], num_morphs)
+				GL.glActiveTexture(GL.GL_TEXTURE3)
+				GL.glBindTexture(GL.GL_TEXTURE_2D, morph_tex_id)
 				if m_idx != last_mesh:
-					GL.glActiveTexture(GL.GL_TEXTURE3)
-					GL.glBindTexture(GL.GL_TEXTURE_2D, morph_tex_id)
 					w_arr = self._mesh_morph_weights.get(m_idx)
-					if w_arr is not None and u.get("u_morph_weights", -1) >= 0:
-						GL.glUniform1fv(u["u_morph_weights"], len(w_arr), w_arr)
+					w_loc = u.get("u_morph_weights", -1)
+					if w_loc < 0:
+						w_loc = u.get("u_morph_weights[0]", -1)
+					if w_arr is not None and w_loc >= 0:
+						GL.glUniform1fv(w_loc, len(w_arr), w_arr)
 					last_mesh = m_idx
 			elif u.get("u_num_morphs", -1) >= 0:
 				GL.glUniform1i(u["u_num_morphs"], 0)
@@ -1448,8 +1153,6 @@ class VRMModel:
 		u = self.shader_mgr.uniforms
 		GL.glUniformMatrix4fv(u["u_mvp"], 1, GL.GL_TRUE, proj @ view @ model_mat)
 		GL.glUniformMatrix4fv(u["u_model"], 1, GL.GL_TRUE, model_mat)
-		GL.glUniform1f(u["u_mouth_weight"], self.mouth_weight)
-		GL.glUniform1f(u["u_blink_weight"], self.blink_weight)
 		GL.glUniform1i(u["u_use_bone_tex_2d"], 1 if self._use_bone_tex_2d else 0)
 		GL.glUniform1i(u["u_bone_tex"], 1)
 		GL.glUniform1i(u["u_bone_tex_2d"], 2)
@@ -1468,13 +1171,6 @@ class VRMModel:
 		GL.glUniform1f(u["u_outline_width"], self.outline_width)
 		GL.glUniform3f(u["u_outline_color"], *self.outline_color)
 		GL.glUniform1i(u["u_outline_tint_albedo"], 1 if self.outline_tint_albedo else 0)
-
-		if u.get("u_time", -1) >= 0:
-			GL.glUniform1f(u["u_time"], float(time.time() - self._start_time))
-		if u.get("u_resolution", -1) >= 0:
-			GL.glUniform2f(u["u_resolution"], float(self.viewport_w), float(self.viewport_h))
-
-		self._upload_custom_uniforms()
 
 		if self.outline_enabled and self.outline_width > 0.0:
 			self._render_primitives(u, is_outline_pass=True)
@@ -1512,13 +1208,11 @@ class VRMModel:
 		self._expr_weights.clear()
 		self._expr_targets.clear()
 		self._expr_fade_speed.clear()
-		self._mesh_morph_slots.clear()
 		self._mesh_morph_weights.clear()
 		self.clips.clear()
 		self.spring_chains.clear()
-
-	def Dispose(self):
-		self.Release(release_shader=True)
+		self.spring_colliders.clear()
+		self._face.reset()
 
 	def _init_bone_buffers(self):
 		self.bone_buf = int(GL.glGenBuffers(1))
@@ -1554,43 +1248,40 @@ class VRMModel:
 		exts = gltf.get("extensions", {})
 		raw_exprs: Dict[str, Dict[str, Any]] = {}
 
+		# Only load essential targets (blink, aa, happy, sad, angry, neutral) to keep GPU morph slots clean
+		wanted = {"blink", "fcl_eye_close", "aa", "a", "fcl_mth_a", "happy", "joy", "fcl_all_joy", "sad", "sorrow", "fcl_all_sorrow", "angry", "fcl_all_angry", "neutral", "fcl_all_neutral"}
+
 		if "VRMC_vrm" in exts:
 			expr_root = exts["VRMC_vrm"].get("expressions", {})
 			for group_key in ("preset", "custom"):
 				for ename, edef in expr_root.get(group_key, {}).items():
+					if ename.lower() not in wanted:
+						continue
 					binds = []
 					for b in edef.get("morphTargetBinds", []):
 						ni = b.get("node")
 						if ni is not None and 0 <= ni < self.num_nodes and "mesh" in self.nodes[ni]:
 							binds.append((self.nodes[ni]["mesh"], int(b["index"]), float(b.get("weight", 1.0))))
-					raw_exprs[ename] = {
-						"binds": binds,
-						"isBinary": bool(edef.get("isBinary", False)),
-						"overrideBlink": str(edef.get("overrideBlink", "none")),
-						"overrideLookAt": str(edef.get("overrideLookAt", "none")),
-						"overrideMouth": str(edef.get("overrideMouth", "none")),
-					}
+					raw_exprs[ename] = {"binds": binds}
 		elif "VRM" in exts:
 			for grp in exts["VRM"].get("blendShapeMaster", {}).get("blendShapeGroups", []):
 				pr = str(grp.get("presetName", "")).strip()
 				nm = str(grp.get("name", "")).strip()
 				ename = pr if (pr and pr.lower() != "unknown") else nm
-				if not ename:
+				if not ename or (ename.lower() not in wanted and nm.lower() not in wanted):
 					continue
 				binds = []
 				for b in grp.get("binds", []):
 					if b.get("mesh") is not None:
-						binds.append((int(b["mesh"]), int(b["index"]), float(b.get("weight", 100.0)) / 100.0))
-				raw_exprs[ename] = {
-					"binds": binds,
-					"isBinary": bool(grp.get("isBinary", False)),
-					"overrideBlink": "none",
-					"overrideLookAt": "none",
-					"overrideMouth": "none",
-				}
+						raw_w = float(b.get("weight", 100.0))
+						norm_w = raw_w / 100.0 if raw_w > 1.0 else raw_w
+						binds.append((int(b["mesh"]), int(b["index"]), norm_w))
+				raw_exprs[ename] = {"binds": binds}
+				if pr and nm and pr.lower() != "unknown" and nm.lower() != ename.lower():
+					self._expr_canonical[nm.lower()] = ename
 
 		mesh_targets: Dict[int, List[int]] = {}
-		for edef in raw_exprs.values():
+		for _, edef in raw_exprs.items():
 			for m_idx, t_idx, _ in edef["binds"]:
 				lst = mesh_targets.setdefault(m_idx, [])
 				if t_idx not in lst and len(lst) < MAX_MORPH_TARGETS:
@@ -1608,14 +1299,10 @@ class VRMModel:
 				slot = mesh_target_to_slot.get(m_idx, {}).get(t_idx)
 				if slot is not None:
 					slots.append((m_idx, slot, bw))
-			self._expressions[ename] = {
-				"slots": slots,
-				"isBinary": edef["isBinary"],
-				"overrideBlink": edef["overrideBlink"],
-				"overrideLookAt": edef["overrideLookAt"],
-				"overrideMouth": edef["overrideMouth"],
-			}
+			self._expressions[ename] = {"slots": slots}
 			self._expr_canonical[canon] = ename
+			for alias in _EXPRESSION_ALIASES.get(canon, ()):
+				self._expr_canonical.setdefault(alias.lower(), ename)
 			self._expr_weights[ename] = 0.0
 			self._expr_targets[ename] = 0.0
 			self._expr_fade_speed[ename] = 0.0
@@ -1624,45 +1311,91 @@ class VRMModel:
 
 	def _parse_vrm_spring_bones(self, gltf: Dict[str, Any]):
 		self.spring_chains.clear()
+		self.spring_colliders.clear()
 		exts = gltf.get("extensions", {})
-		
-		# Parse VRMC_springBone (VRM 1.0)
-		if "VRMC_springBone" in exts:
+
+		if "VRM" in exts:
+			sec = exts["VRM"].get("secondaryAnimation", {})
+			for cg in sec.get("colliderGroups", []):
+				ni = cg.get("node", -1)
+				if 0 <= ni < self.num_nodes:
+					for col in cg.get("colliders", []):
+						off = np.array(col.get("offset", {"x": 0.0, "y": 0.0, "z": 0.0}) if isinstance(col.get("offset"), list) else [
+							col.get("offset", {}).get("x", 0.0),
+							col.get("offset", {}).get("y", 0.0),
+							col.get("offset", {}).get("z", 0.0),
+						], dtype=np.float32)
+						self.spring_colliders.append({"node": ni, "offset": off, "radius": float(col.get("radius", 0.05))})
+
+			for bg in sec.get("boneGroups", []):
+				stiff = float(bg.get("stiffiness", bg.get("stiffness", 1.0)))
+				drag = float(bg.get("dragForce", 0.4))
+				grav_power = float(bg.get("gravityPower", 0.0))
+				gdir = bg.get("gravityDir", {"x": 0.0, "y": -1.0, "z": 0.0})
+				grav_dir = np.array(gdir if isinstance(gdir, list) else [gdir.get("x", 0.0), gdir.get("y", -1.0), gdir.get("z", 0.0)], dtype=np.float32)
+				hit_r = float(bg.get("hitRadius", 0.02))
+
+				for root_ni in bg.get("bones", []):
+					if not (0 <= root_ni < self.num_nodes):
+						continue
+					chain_nodes = []
+					curr = root_ni
+					while 0 <= curr < self.num_nodes:
+						chain_nodes.append(curr)
+						children = self.nodes[curr].get("children", [])
+						curr = children[0] if children else -1
+					if chain_nodes:
+						joints = []
+						for idx_in_chain, ni in enumerate(chain_nodes):
+							pos = self.rest_gp[ni].copy()
+							child_ni = chain_nodes[idx_in_chain + 1] if (idx_in_chain + 1 < len(chain_nodes)) else -1
+							local_axis = self.base_t[child_ni].copy() if child_ni >= 0 else np.array([0.0, -0.07, 0.0], dtype=np.float32)
+							blen = max(0.02, float(np.linalg.norm(local_axis)))
+							tail = pos + Quat.rot(self.rest_gr[ni], local_axis)
+							joints.append({
+								"node": ni, "curr_tail": tail.copy(), "prev_tail": tail.copy(),
+								"local_axis": local_axis / blen, "length": blen,
+								"stiffness": stiff, "drag": drag, "gravity_power": grav_power,
+								"gravity_dir": grav_dir, "radius": hit_r,
+							})
+						self.spring_chains.append({"joints": joints})
+
+		elif "VRMC_springBone" in exts:
 			sb = exts["VRMC_springBone"]
-			for spring in sb.get("springs", []):
-				joints = spring.get("joints", [])
-				stiffness = float(spring.get("stiffness", 1.0))
-				drag = float(spring.get("dragForce", 0.4))
-				gravity_power = float(spring.get("gravityPower", 1.0))
-				gravity_dir = spring.get("gravityDir", [0.0, -1.0, 0.0])
-				
-				for j in range(len(joints) - 1):
-					h_idx = joints[j].get("node")
-					t_idx = joints[j + 1].get("node")
-					if h_idx is not None and t_idx is not None and 0 <= h_idx < self.num_nodes and 0 <= t_idx < self.num_nodes:
-						# Compute rest local bone length and axis
-						rest_pos_h = self.rest_gp[h_idx]
-						rest_pos_t = self.rest_gp[t_idx]
-						diff = rest_pos_t - rest_pos_h
-						b_len = float(np.linalg.norm(diff))
-						if b_len < 1e-5:
-							b_len = 0.1
-						
-						# Transform world diff back to parent local space
-						p_rot_inv = Quat.conj(self.rest_gr[h_idx])
-						local_axis = Quat.rot(p_rot_inv, diff / b_len)
-						
-						self.spring_chains.append({
-							"head_idx": h_idx,
-							"tail_idx": t_idx,
-							"stiffness": stiffness * 5.0,
-							"drag": drag,
-							"gravity_power": gravity_power,
-							"gravity_dir": gravity_dir,
-							"bone_length": b_len,
-							"local_axis": local_axis,
-							"prev_tail": None
-						})
+			for col in sb.get("colliders", []):
+				ni = col.get("node", -1)
+				shape = col.get("shape", {}).get("sphere", {})
+				if 0 <= ni < self.num_nodes and shape:
+					self.spring_colliders.append({
+						"node": ni,
+						"offset": np.array(shape.get("offset", [0.0, 0.0, 0.0]), dtype=np.float32),
+						"radius": float(shape.get("radius", 0.05)),
+					})
+			for sp in sb.get("springs", []):
+				j_defs = sp.get("joints", [])
+				joints = []
+				for idx_j, jd in enumerate(j_defs):
+					ni = jd.get("node", -1)
+					if not (0 <= ni < self.num_nodes):
+						continue
+					pos = self.rest_gp[ni].copy()
+					if idx_j + 1 < len(j_defs) and 0 <= j_defs[idx_j + 1].get("node", -1) < self.num_nodes:
+						local_axis = self.base_t[j_defs[idx_j + 1]["node"]].copy()
+					else:
+						local_axis = np.array([0.0, -0.07, 0.0], dtype=np.float32)
+					blen = max(0.02, float(np.linalg.norm(local_axis)))
+					tail = pos + Quat.rot(self.rest_gr[ni], local_axis)
+					joints.append({
+						"node": ni, "curr_tail": tail.copy(), "prev_tail": tail.copy(),
+						"local_axis": local_axis / blen, "length": blen,
+						"stiffness": float(jd.get("stiffness", 1.0)),
+						"drag": float(jd.get("dragForce", 0.4)),
+						"gravity_power": float(jd.get("gravityPower", 0.0)),
+						"gravity_dir": np.array(jd.get("gravityDir", [0.0, -1.0, 0.0]), dtype=np.float32),
+						"radius": float(jd.get("hitRadius", 0.02)),
+					})
+				if joints:
+					self.spring_chains.append({"joints": joints})
 
 	def _load_vrm_geometry_from_gltf(self, gltf: Dict[str, Any], blob: bytes):
 		exts = gltf.get("extensions", {})
@@ -1695,7 +1428,6 @@ class VRMModel:
 		]
 
 		mesh_target_to_slot = self._parse_vrm_expressions(gltf)
-		self._parse_vrm_spring_bones(gltf)
 
 		samplers, images = gltf.get("samplers", []), gltf.get("images", [])
 		GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
@@ -1739,7 +1471,6 @@ class VRMModel:
 			slot_map = mesh_target_to_slot.get(m_idx, {})
 			num_morphs = len(slot_map)
 			if num_morphs > 0:
-				self._mesh_morph_slots[m_idx] = num_morphs
 				self._mesh_morph_weights[m_idx] = np.zeros(num_morphs, dtype=np.float32)
 
 			for prim in mesh.get("primitives", []):
@@ -1778,9 +1509,11 @@ class VRMModel:
 					morph_tensor = np.zeros((nv, num_morphs, 4), dtype=np.float32)
 					for t_idx, slot in slot_map.items():
 						if 0 <= t_idx < len(targets) and "POSITION" in targets[t_idx]:
-							morph_tensor[:, slot, :3] = VrmParser.accessor_data(
+							delta = VrmParser.accessor_data(
 								gltf, blob, targets[t_idx]["POSITION"]
 							).astype(np.float32)
+							if len(delta) == nv:
+								morph_tensor[:, slot, :3] = delta
 					flat_texels = morph_tensor.reshape((-1, 4))
 					tex_h = max(1, (len(flat_texels) + MORPH_TEX_WIDTH - 1) // MORPH_TEX_WIDTH)
 					padded = np.zeros((tex_h * MORPH_TEX_WIDTH, 4), dtype=np.float32)
@@ -2007,6 +1740,7 @@ class VRMModel:
 				self.blend_time = 0.0
 			self.clip_idx = new_idx % len(self.clips)
 			self.clip_elapsed = 0.0
+			self._clip_ended_fired = False
 
 	def _apply_world_delta(self, cr: List[np.ndarray], bone_name: str, wq: np.ndarray):
 		ni = self.bone_map.get(bone_name)
@@ -2024,95 +1758,111 @@ class VRMModel:
 			ld = wq
 		cr[ni] = Quat.norm(Quat.mul(ld, cr[ni]))
 
+	def _step_spring_bones(self, dt: float, gm: List[np.ndarray], cr: List[np.ndarray]):
+		if not self.spring_enabled or not self.spring_chains or dt <= 0.0:
+			return
+
+		sub_dt = min(dt, 0.033)
+		for chain in self.spring_chains:
+			for j in chain["joints"]:
+				ni = j["node"]
+				pi = self.parent[ni]
+				parent_mat = gm[pi] if pi >= 0 else np.eye(4, dtype=np.float32)
+				parent_rot = Quat.from_mat3(parent_mat[:3, :3])
+				head_pos = gm[ni][:3, 3]
+
+				inertia = (j["curr_tail"] - j["prev_tail"]) * (1.0 - min(0.95, j["drag"]))
+				rest_dir = Quat.rot(Quat.norm(Quat.mul(parent_rot, self.base_r[ni])), j["local_axis"])
+				stiff_force = rest_dir * (j["stiffness"] * sub_dt * 12.0)
+				grav_force = j["gravity_dir"] * (j["gravity_power"] * sub_dt * 4.0)
+
+				next_tail = j["curr_tail"] + inertia + stiff_force + grav_force
+				delta = next_tail - head_pos
+				dlen = float(np.linalg.norm(delta))
+				if dlen > 1e-6:
+					next_tail = head_pos + (delta / dlen) * j["length"]
+				else:
+					next_tail = head_pos + rest_dir * j["length"]
+
+				for col in self.spring_colliders:
+					c_mat = gm[col["node"]]
+					c_pos = c_mat[:3, 3] + (c_mat[:3, :3] @ col["offset"])
+					diff = next_tail - c_pos
+					dist = float(np.linalg.norm(diff))
+					min_d = col["radius"] + j["radius"]
+					if 1e-6 < dist < min_d:
+						next_tail = c_pos + (diff / dist) * min_d
+						vec = next_tail - head_pos
+						vlen = max(1e-6, float(np.linalg.norm(vec)))
+						next_tail = head_pos + (vec / vlen) * j["length"]
+
+				j["prev_tail"] = j["curr_tail"].copy()
+				j["curr_tail"] = next_tail
+
+				aim_dir = next_tail - head_pos
+				rot_delta = Quat.from_to(rest_dir, aim_dir)
+				world_rot = Quat.norm(Quat.mul(rot_delta, Quat.mul(parent_rot, self.base_r[ni])))
+				cr[ni] = Quat.norm(Quat.mul(Quat.conj(parent_rot), world_rot))
+				lm_local = VrmParser.trs_to_mat4(self.base_t[ni], cr[ni], self.base_s[ni])
+				gm[ni] = parent_mat @ lm_local
+
 	def _compute_pose(self, dt: float, tyaw: float, tpitch: float, elapsed: float = 0.0):
 		anim_dt = 0.0 if self.anim_paused else (dt * self.anim_speed)
 
 		if self.anim_enabled and self.clips:
 			self.clip_elapsed += anim_dt
 			c = self.clips[self.clip_idx]
-			if self.auto_cycle and len(self.clips) > 1 and self.clip_elapsed >= c["play_dur"]:
-				finished_name = c["name"]
-				self.prev_pose = self._eval_clip(c, c["min_t"] + c["dur"])
-				self.blend_time = self.blend_duration
-				self.clip_idx = (self.clip_idx + 1) % len(self.clips)
-				self.clip_elapsed = 0.0
-				c = self.clips[self.clip_idx]
-				if self.on_clip_end is not None:
-					self.on_clip_end(self, finished_name)
-			elif c["dur"] > 0.0 and self.clip_elapsed >= c["dur"]:
-				finished_name = c["name"]
-				if not self._current_clip_loop and not c["name"].lower().startswith("idle.vrma"):
-					if self.on_clip_end is not None:
-						self.on_clip_end(self, finished_name)
-					if self._return_to_idle_on_end and any(cl["name"].lower().startswith("idle") for cl in self.clips):
-						self.PlayClip("Idle.vrma", loop=True)
-						c = self.clips[self.clip_idx]
-					else:
-						self.clip_elapsed = c["dur"]
-				else:
-					ct0, cr0, _ = self._eval_clip(c, c["min_t"])
-					ct1, cr1, _ = self._eval_clip(c, c["min_t"] + c["dur"])
-					is_seamless = all(float(np.dot(r0, r1)) > 0.999 for r0, r1 in zip(cr0, cr1))
-					if not is_seamless and self.blend_duration > 0.0:
-						self.prev_pose = self._eval_clip(c, c["min_t"] + c["dur"])
-						self.blend_time = self.blend_duration
-					self.clip_elapsed %= c["dur"]
-					if self.on_clip_end is not None:
-						self.on_clip_end(self, finished_name)
+			dur = c["dur"]
+			if dur > 0.0:
+				if self._current_clip_loop:
+					self.clip_elapsed %= dur
+				elif self.clip_elapsed >= dur:
+					self.clip_elapsed = dur
+					if not self._clip_ended_fired:
+						self._clip_ended_fired = True
+						if self.on_clip_end is not None:
+							_try(self.on_clip_end, self, c["name"])
+						if self._return_to_idle_on_end:
+							idle_i = next(
+								(i for i, cl in enumerate(self.clips) if cl["name"].lower().startswith("idle")),
+								None
+							)
+							if idle_i is not None and idle_i != self.clip_idx:
+								self._current_clip_loop = True
+								self._switch_clip(idle_i)
+								c = self.clips[self.clip_idx]
+								dur = c["dur"]
 
-			t_eval = c["min_t"] + (
-				min(self.clip_elapsed, c["dur"]) if (not self._current_clip_loop and c["dur"] > 0.0)
-				else ((self.clip_elapsed % c["dur"]) if c["dur"] > 0.0 else 0.0)
-			)
+			t_eval = c["min_t"] + (self.clip_elapsed if dur > 0.0 else 0.0)
 			ct, cr, cs = self._eval_clip(c, t_eval)
 
-			if self.blend_time > 0.0 and self.prev_pose is not None:
+			if self.prev_pose is not None and self.blend_time > 0.0:
 				self.blend_time = max(0.0, self.blend_time - dt)
-				a = 1.0 - (self.blend_time / max(1e-6, self.blend_duration))
+				alpha = 1.0 - (self.blend_time / max(1e-4, self.blend_duration))
+				alpha = alpha * alpha * (3.0 - 2.0 * alpha)
 				pt, pr, ps = self.prev_pose
 				for i in range(self.num_nodes):
-					ct[i] = (1.0 - a) * pt[i] + a * ct[i]
-					cr[i] = Quat.slerp(pr[i], cr[i], a)
-					cs[i] = (1.0 - a) * ps[i] + a * cs[i]
+					ct[i] = (1.0 - alpha) * pt[i] + alpha * ct[i]
+					cr[i] = Quat.slerp(pr[i], cr[i], alpha)
+					cs[i] = (1.0 - alpha) * ps[i] + alpha * cs[i]
 				if self.blend_time <= 0.0:
 					self.prev_pose = None
 		else:
 			ct = [t.copy() for t in self.base_t]
 			cr = [r.copy() for r in self.base_r]
 			cs = [s.copy() for s in self.base_s]
-			for side, zs in (("leftUpperArm", 1.0), ("rightUpperArm", -1.0)):
-				ai = self.bone_map.get(side)
-				if ai is not None:
-					cr[ai] = Quat.norm(Quat.mul(self.base_r[ai], Quat.euler(0.0, 0.0, zs * 1.15)))
 
 		if self.auto_breath and self.breath_intensity > 0.0:
-			breath_wave = math.sin(elapsed * 1.65) * 0.012 * self.breath_intensity
-			self._apply_world_delta(cr, "chest", Quat.euler(0.0, breath_wave, 0.0))
+			breath_phase = math.sin(elapsed * 1.55)
+			self._apply_world_delta(cr, "spine", Quat.euler(0.0, breath_phase * 0.012 * self.breath_intensity, 0.0))
+			self._apply_world_delta(cr, "chest", Quat.euler(0.0, breath_phase * 0.026 * self.breath_intensity, 0.0))
+			self._apply_world_delta(cr, "neck", Quat.euler(0.0, -breath_phase * 0.014 * self.breath_intensity, 0.0))
 
-		for bone_name, (rot_q, additive) in self._bone_rot_overrides.items():
-			ni = self.bone_map.get(bone_name)
-			if ni is not None:
-				if additive:
-					cr[ni] = Quat.norm(Quat.mul(cr[ni], rot_q))
-				else:
-					cr[ni] = rot_q.copy()
-
-		for bone_name, (trans_v, additive) in self._bone_trans_overrides.items():
-			ni = self.bone_map.get(bone_name)
-			if ni is not None:
-				if additive:
-					ct[ni] = ct[ni] + trans_v
-				else:
-					ct[ni] = trans_v.copy()
-
-		sm = 1.0 - math.exp(-10.0 * max(0.0, min(dt, 0.1)))
-		self.cur_yaw += (tyaw - self.cur_yaw) * sm
-		self.cur_pitch += (tpitch - self.cur_pitch) * sm
-		self._apply_world_delta(cr, "neck", Quat.euler(self.cur_yaw * 0.35, self.cur_pitch * 0.35))
-		self._apply_world_delta(cr, "head", Quat.euler(self.cur_yaw * 0.55, self.cur_pitch * 0.55))
-		eq = Quat.euler(self.cur_yaw * 0.25, self.cur_pitch * 0.25)
-		self._apply_world_delta(cr, "leftEye", eq)
-		self._apply_world_delta(cr, "rightEye", eq)
+		if abs(tyaw) > 1e-5 or abs(tpitch) > 1e-5:
+			if "neck" in self.bone_map:
+				self._apply_world_delta(cr, "neck", Quat.euler(tyaw * 0.35, tpitch * 0.35, 0.0))
+			if "head" in self.bone_map:
+				self._apply_world_delta(cr, "head", Quat.euler(tyaw * 0.65, tpitch * 0.65, 0.0))
 
 		gm = [None] * self.num_nodes
 
@@ -2126,53 +1876,7 @@ class VRMModel:
 		for i in range(self.num_nodes):
 			get_g(i)
 
-		# --- VERLET SPRINGBONE PHYSICS SIMULATION PASS ---
-		if hasattr(self, 'spring_chains') and self.spring_chains and dt > 1e-5:
-			model_world_mat = self._get_model_matrix()
-			for chain in self.spring_chains:
-				h_idx = chain["head_idx"]
-				t_idx = chain["tail_idx"]
-				
-				head_w_pos = (model_world_mat @ gm[h_idx])[:3, 3]
-				tail_w_pos = (model_world_mat @ gm[t_idx])[:3, 3]
-				
-				if chain["prev_tail"] is None:
-					chain["prev_tail"] = tail_w_pos.copy()
-
-				velocity = (tail_w_pos - chain["prev_tail"]) * (1.0 - chain["drag"])
-				rest_dir_world = Quat.rot(gm[h_idx][:3, :3], chain["local_axis"]) * chain["bone_length"]
-				target_w_pos = head_w_pos + rest_dir_world
-				stiff_force = (target_w_pos - tail_w_pos) * chain["stiffness"] * (dt * dt)
-				gravity_force = np.array(chain["gravity_dir"], dtype=np.float32) * chain["gravity_power"] * (dt * dt)
-
-				next_tail = tail_w_pos + velocity + stiff_force + gravity_force
-
-				to_tail = next_tail - head_w_pos
-				current_len = np.linalg.norm(to_tail)
-				if current_len > 1e-6:
-					next_tail = head_w_pos + (to_tail / current_len) * chain["bone_length"]
-
-				chain["prev_tail"] = tail_w_pos.copy()
-
-				parent_world_rot_inv = np.linalg.inv(gm[h_idx][:3, :3])
-				local_dir_solved = parent_world_rot_inv @ (next_tail - head_w_pos)
-				l_norm = np.linalg.norm(local_dir_solved)
-				if l_norm > 1e-6:
-					local_dir_solved /= l_norm
-					rest_local_axis = chain["local_axis"]
-					dot_val = np.dot(rest_local_axis, local_dir_solved)
-					if dot_val < 0.9999:
-						cross_axis = np.cross(rest_local_axis, local_dir_solved)
-						cross_norm = np.linalg.norm(cross_axis)
-						if cross_norm > 1e-6:
-							angle = np.arccos(np.clip(dot_val, -1.0, 1.0))
-							delta_q = Quat.from_axis_angle(cross_axis / cross_norm, angle)
-							cr[h_idx] = Quat.norm(Quat.mul(cr[h_idx], delta_q))
-							
-							# Recalculate gm[h_idx] and downstream matrices if needed
-							lm_h = VrmParser.trs_to_mat4(ct[h_idx], cr[h_idx], cs[h_idx])
-							p_h = self.parent[h_idx]
-							gm[h_idx] = gm[p_h] @ lm_h if p_h >= 0 else lm_h
+		self._step_spring_bones(dt, gm, cr)
 
 		skin_mats = [
 			np.empty((0, 4, 4), dtype=np.float32) if not joints else (
@@ -2220,7 +1924,7 @@ Model = VRMModel
 
 
 # =============================================================================
-# 6. LIVE2D-STYLE MODULE-LEVEL FUNCTIONS
+# 7. MODULE-LEVEL FUNCTIONS
 # =============================================================================
 
 def init() -> bool:
@@ -2237,9 +1941,10 @@ def glInit() -> bool:
 
 def dispose():
 	global _ACTIVE_VRM_MODEL
-	if _ACTIVE_VRM_MODEL:
-		_ACTIVE_VRM_MODEL.Release()
+	if _ACTIVE_VRM_MODEL is not None:
+		m = _ACTIVE_VRM_MODEL
 		_ACTIVE_VRM_MODEL = None
+		m.Release()
 	VRM_CACHE.clear()
 	VRMA_CACHE.clear()
 
@@ -2255,17 +1960,6 @@ def loadVRM(path: str) -> Optional[Dict[str, Any]]:
 		return None
 
 
-def loadVRMA(path: str) -> Optional[Dict[str, Any]]:
-	if not os.path.exists(path):
-		return None
-	try:
-		gltf, blob = VrmParser.read_glb(path)
-		VRMA_CACHE[path] = {"path": path, "gltf": gltf, "blob": blob}
-		return VRMA_CACHE[path]
-	except Exception:
-		return None
-
-
 def playVRM(path: str) -> bool:
 	m = get_active_vrm_model()
 	return m.LoadModel(path) if m else False
@@ -2274,40 +1968,3 @@ def playVRM(path: str) -> bool:
 def playVRMA(anim_name: str, loop: Optional[bool] = None) -> bool:
 	m = get_active_vrm_model()
 	return m.PlayClip(anim_name, loop=loop) if m else False
-
-
-def mouthMovement(state: int):
-	m = get_active_vrm_model()
-	if m:
-		m.SetSpeakingMouth(state == 1)
-
-
-def headMovement(state: int):
-	global _GLOBAL_HEAD_FOLLOWING
-	_GLOBAL_HEAD_FOLLOWING = (state == 1)
-	m = get_active_vrm_model()
-	if m:
-		m.SetHeadFollowing(state == 1)
-
-
-def setExpression(name: str, weight: float, duration: float = 0.0) -> bool:
-	m = get_active_vrm_model()
-	return m.SetExpression(name, weight, duration=duration) if m else False
-
-
-def setLighting(**kwargs):
-	m = get_active_vrm_model()
-	if m:
-		m.SetLighting(**kwargs)
-
-
-def setOutline(enabled: bool = True, **kwargs):
-	m = get_active_vrm_model()
-	if m:
-		m.SetOutline(enabled=enabled, **kwargs)
-
-
-def setCamera(**kwargs):
-	m = get_active_vrm_model()
-	if m:
-		m.SetCamera(**kwargs)
