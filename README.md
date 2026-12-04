@@ -135,7 +135,8 @@ model.PlayOverlay(
 | `vrm.loadVRM(path)` | Parses and caches a `.vrm` file in `VRM_CACHE`. |
 | `vrm.loadVRMA(path)` | Parses and caches a `.vrma` file in `VRMA_CACHE`. |
 | `vrm.playVRM(path)` | Loads a `.vrm` file into the currently active `VRMModel` instance. |
-| `vrm.playVRMA(anim_name)` | Plays a loaded `.vrma` animation clip on the active `VRMModel`. |
+| `vrm.playVRMA(anim_name, loop=None)` | Plays a loaded `.vrma` animation clip on the active `VRMModel`. |
+| `vrm.setIdle(clip, play_now=True, blend_duration=None)` | Sets the default/fallback idle `.vrma` clip by name, index, or file path (can be called before or after `LoadModel`). |
 | `vrm.playVRMAOverlay(anim_name, mask="upper", weight=1.0, loop=False, fade_in=0.25, fade_out=0.25, speed=1.0, layer_name="overlay", additive=False)` | Plays an overlay `.vrma` clip concurrently on top of the active base animation. |
 | `vrm.stopVRMAOverlay(layer_name="overlay", fade_out=None)` | Smoothly fades out and stops a named overlay layer on the active `VRMModel`. |
 | `vrm.blendVRMAs(clip_a, clip_b, weight=0.5, mask="full", loop=True, fade_in=0.25, fade_out=0.25, layer_name="blend")` | Blends two loaded `.vrma` clips together on the active `VRMModel`. |
@@ -149,7 +150,7 @@ model.PlayOverlay(
 | Callable | Description |
 | :--- | :--- |
 | `vrm.Model(vrm_path=None, vertex_src=None, fragment_src=None)` | Creates a model instance (optionally loading a `.vrm` or compiling custom GLSL shaders immediately). Supports context managers (`with vrm.Model(...) as model:`). |
-| `model.LoadModel(filepath)` | Loads a `.vrm` model from disk and auto-discovers `.vrma` clips in the same directory. |
+| `model.LoadModel(filepath, anim_paths=None, idle_clip=None)` | Loads a `.vrm` model, loads `.vrma` clips from `anim_paths` (or discovers the model folder), and starts on the first clip unless `idle_clip` or `SetIdle` is specified. |
 | `model.Resize(width, height)` | Updates the OpenGL viewport dimensions and camera aspect ratio. |
 | `model.Update(dt=None)` | Advances animations, overlay layers, SpringBone physics, mouth loop, auto-blink, breathing, head tracking, and bone skinning matrices. |
 | `model.Draw()` | Renders the model (including the outline pass if enabled) to the active OpenGL framebuffer. |
@@ -177,10 +178,12 @@ model.PlayOverlay(
 
 | Callable / Attribute | Description |
 | :--- | :--- |
-| `model.LoadAnimation(filepath)` | Loads an external `.vrma` animation file and retargets it to the model's skeleton. |
-| `model.PlayClip(clip_name, loop=True)` | Cross-fades the base track to a loaded `.vrma` clip by filename (e.g., `"Idle.vrma"`). |
-| `model.StopAllMotions()` | Fades out active overlay layers, stops speaking mouth animation, and returns to `"Idle.vrma"`. |
-| `model.SetBaseLoop(loop: bool)` | Forces the current base clip to loop instead of auto-returning to `"Idle.vrma"`. |
+| `model.LoadVRMA(filepath, clip_name=None)` | Loads an external `.vrma` animation file and retargets it to the model's skeleton. |
+| `model.SetIdle(clip, play_now=True, blend_duration=None)` | Picks the default fallback idle animation by clip name, index, or `.vrma` path (defaults to the first loaded clip if never called). |
+| `model.GetIdle()` | Returns the filename of the active fallback idle clip (or `None`). |
+| `model.PlayClip(clip_name, loop=None, blend_duration=None)` | Cross-fades the base track to a loaded `.vrma` clip by filename or index. |
+| `model.StopAllMotions()` | Fades out active overlay layers, stops speaking mouth animation, and returns to the active idle clip. |
+| `model.SetBaseLoop(loop: bool)` | Forces the current base clip to loop instead of auto-returning to the idle clip. |
 | `model.GetClipNames()` | Returns a list of all loaded `.vrma` clip names. |
 | `model.anim_enabled` | `bool` (default `True`): enables or disables skeletal clip playback. |
 | `model.anim_paused` | `bool` (default `False`): pauses or resumes the active animation clip. |
