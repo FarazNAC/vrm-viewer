@@ -1136,10 +1136,11 @@ class VRMModel:
 
 		self._idle_clip_idx = idx
 		if play_now:
-			self._current_clip_loop = True
-			self._clip_ended_fired = False
 			if idx != self.clip_idx:
-				self._switch_clip(idx, blend_duration=blend_duration)
+				self._switch_clip(idx, blend_duration=blend_duration, loop=True)
+			else:
+				self._current_clip_loop = True
+				self._clip_ended_fired = False
 		return True
 
 	def GetIdle(self) -> Optional[str]:
@@ -1157,11 +1158,8 @@ class VRMModel:
 		idx = self._find_clip_index(clip_name)
 		if idx is None:
 			return False
-		if loop is None:
-			self._current_clip_loop = (idx == self._idle_clip_idx) or self.auto_cycle
-		else:
-			self._current_clip_loop = bool(loop)
-		self._switch_clip(idx, blend_duration=blend_duration)
+		target_loop = ((idx == self._idle_clip_idx) or self.auto_cycle) if loop is None else bool(loop)
+		self._switch_clip(idx, blend_duration=blend_duration, loop=target_loop)
 		return True
 
 	def SetBaseLoop(self, loop: bool):
@@ -1374,9 +1372,10 @@ class VRMModel:
 		idx_b = self._find_clip_index(clip_b)
 		if idx_a is None or idx_b is None:
 			return False
-		self.SetBaseLoop(loop)
 		if idx_a != self.clip_idx:
-			self._switch_clip(idx_a, blend_duration=fade_in)
+			self._switch_clip(idx_a, blend_duration=fade_in, loop=loop)
+		else:
+			self.SetBaseLoop(loop)
 		return self.PlayOverlay(
 			idx_b,
 			mask=mask,
@@ -1392,10 +1391,11 @@ class VRMModel:
 		self.StopAllOverlays(fade_out=self.blend_duration)
 		if self.clips:
 			idle_i = self._idle_clip_idx if (0 <= self._idle_clip_idx < len(self.clips)) else 0
-			self._current_clip_loop = True
-			self._clip_ended_fired = False
 			if idle_i != self.clip_idx:
-				self._switch_clip(idle_i)
+				self._switch_clip(idle_i, loop=True)
+			else:
+				self._current_clip_loop = True
+				self._clip_ended_fired = False
 
 	def HitPart(self, x: float, y: float, return_all: bool = False) -> Any:
 		if GL is None:
@@ -2140,15 +2140,52 @@ class VRMModel:
 
 		return ct, cr, cs
 
-	def _switch_clip(self, new_idx: int, blend_duration: Optional[float] = None):
+	def _clip_needs_loop_blend(self, clip: Dict[str, Any]) -> bool:
+		cached = clip.get("_loop_blend")
+		if cached is not None:
+			return bool(cached)
+		dur = clip.get("dur", 0.0)
+		if dur <= 0.2:
+			clip["_loop_blend"] = False
+			return False
+		t0, r0, _ = self._eval_clip(clip, clip["min_t"])
+		t1, r1, _ = self._eval_clip(clip, clip["min_t"] + dur)
+		needs = False
+		for i in range(self.num_nodes):
+			if abs(float(np.dot(r0[i], r1[i]))) < 0.996 or float(np.linalg.norm(t1[i] - t0[i])) > 0.02:
+				needs = True
+				break
+		clip["_loop_blend"] = needs
+		return needs
+
+	def _eval_current_base_pose(self, t_rel_override: Optional[float] = None):
+		c = self.clips[self.clip_idx]
+		dur = c["dur"]
+		if dur > 0.0:
+			if t_rel_override is not None:
+				t_rel = t_rel_override
+			else:
+				t_rel = (self.clip_elapsed % dur) if self._current_clip_loop else min(self.clip_elapsed, dur)
+			t_eval = c["min_t"] + t_rel
+		else:
+			t_eval = c["min_t"]
+		ct, cr, cs = self._eval_clip(c, t_eval)
+		if self.prev_pose is not None and self.blend_time > 0.0:
+			bd = max(1e-4, self._active_blend_duration if self._active_blend_duration > 0.0 else self.blend_duration)
+			alpha = max(0.0, min(1.0, 1.0 - (self.blend_time / bd)))
+			alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+			pt, pr, ps = self.prev_pose
+			for i in range(self.num_nodes):
+				ct[i] = (1.0 - alpha) * pt[i] + alpha * ct[i]
+				cr[i] = Quat.slerp(pr[i], cr[i], alpha)
+				cs[i] = (1.0 - alpha) * ps[i] + alpha * cs[i]
+		return ct, cr, cs
+
+	def _switch_clip(self, new_idx: int, blend_duration: Optional[float] = None, loop: Optional[bool] = None):
 		if self.clips:
 			bd = self.blend_duration if blend_duration is None else max(0.0, float(blend_duration))
-			c = self.clips[self.clip_idx]
 			if bd > 0.0:
-				self.prev_pose = self._eval_clip(
-					c,
-					c["min_t"] + ((self.clip_elapsed % c["dur"]) if c["dur"] > 0.0 else 0.0)
-				)
+				self.prev_pose = self._eval_current_base_pose()
 				self.blend_time = bd
 				self._active_blend_duration = bd
 			else:
@@ -2156,6 +2193,8 @@ class VRMModel:
 				self.blend_time = 0.0
 				self._active_blend_duration = 0.0
 			self.clip_idx = new_idx % len(self.clips)
+			if loop is not None:
+				self._current_clip_loop = bool(loop)
 			self.clip_elapsed = 0.0
 			self._clip_ended_fired = False
 
@@ -2302,7 +2341,13 @@ class VRMModel:
 			dur = c["dur"]
 			if dur > 0.0:
 				if self._current_clip_loop:
-					self.clip_elapsed %= dur
+					if self.clip_elapsed >= dur:
+						if self.blend_duration > 0.0 and self._clip_needs_loop_blend(c):
+							bd = min(self.blend_duration, dur * 0.25)
+							self.prev_pose = self._eval_current_base_pose(t_rel_override=dur)
+							self.blend_time = bd
+							self._active_blend_duration = bd
+						self.clip_elapsed %= dur
 				elif self.clip_elapsed >= dur:
 					self.clip_elapsed = dur
 					if not self._clip_ended_fired:
@@ -2312,8 +2357,7 @@ class VRMModel:
 						if self._return_to_idle_on_end:
 							idle_i = self._idle_clip_idx if (0 <= self._idle_clip_idx < len(self.clips)) else (0 if self.clips else None)
 							if idle_i is not None and idle_i != self.clip_idx:
-								self._current_clip_loop = True
-								self._switch_clip(idle_i)
+								self._switch_clip(idle_i, loop=True)
 								c = self.clips[self.clip_idx]
 								dur = c["dur"]
 
