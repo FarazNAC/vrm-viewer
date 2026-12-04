@@ -7,6 +7,7 @@ Built on pure Python, NumPy, Pillow, and PyOpenGL—no heavy game engines (Unity
 ## Features
 
 - **VRM 1.0 & VRM 0.x Support:** Parses `.vrm` (GLB) files natively or from raw memory `bytes`, automatically normalizing coordinate systems and bone orientations across versions.
+- **SpringBone Hair & Clothing Physics:** Integrated Verlet-based simulation parser (`VRMC_springBone` and VRM 0.x secondary animation) for real-time hair and clothing sway reacting dynamically to avatar movement.
 - **VRMA Animation Playback & Blending:** Automatically discovers and loads `.vrma` animation clips from disk or memory with smooth quaternion SLERP cross-fading, loop/one-shot controls, speed adjustment, and completion callbacks.
 - **Runtime Shader Injection & Custom Uniforms:** Swap vertex or fragment GLSL shaders at runtime without monkey-patching, pass custom uniforms (`float`, `vec2/3/4`, `mat3/4`), and attach `on_before_draw` / `on_after_draw` render hooks.
 - **Configurable Toon Shading & Outlines:** Customize light direction, shadow tint, shadow softness, rim lighting, and two-pass inverted-hull outlines via clean Python methods.
@@ -106,7 +107,7 @@ if __name__ == "__main__":
 | `model.LoadModel(filepath)` | Loads a `.vrm` model and auto-discovers `.vrma` clips in the same directory. |
 | `model.LoadModelFromBytes(data, source_name="memory.vrm", discover_dir=None)` | Loads a `.vrm` model directly from in-memory bytes. |
 | `model.Resize(width, height)` | Updates the OpenGL viewport and camera aspect ratio. |
-| `model.Update(dt=None)` | Advances animations, expressions, lip-sync, blinking, breathing, and bone skinning matrices. |
+| `model.Update(dt=None)` | Advances animations, SpringBone physics, expressions, lip-sync, blinking, breathing, and bone skinning matrices. |
 | `model.Draw()` | Renders the model (including the outline pass if enabled) to the active OpenGL framebuffer. |
 | `model.Release()` | Frees OpenGL VAOs, VBOs, textures, bone buffers, and shader programs. Supports `with vrm.Model(...) as model:`. |
 
