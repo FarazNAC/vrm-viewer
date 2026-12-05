@@ -222,6 +222,9 @@ model.PlayOverlay(
 | `model.SetAutoBreath(enable: bool)` | Enables or disables procedural chest, spine, and neck breathing motion. |
 | `model.SetBreathIntensity(intensity: float)` | Scales breathing motion amplitude (`0.0` to `3.0`, default `1.0`). |
 | `model.SetHeadFollowing(enable: bool)` | Enables or disables cursor head tracking. |
+| `model.SetSpringSensitivity(value)` | Sets the global spring bone sensitivity multiplier (defaults to 5.0). |
+| `model.SetSpringParameters(stiffness_scale=1.0, gravity_power=0.1)` | Adjusts bone group stiffness scaling and gravity pull force on spring bones (default gravity 0.1). |
+| `model.reset_spring_defaults()` | Resets spring sensitivity to 5.0 and gravity to 0.1 |
 | `model.Drag(x, y)` | Smoothly rotates neck and head toward cursor coordinates (accepts pixel coordinates or normalized `[-1, 1]` values). |
 | `model.HitPart(x, y, return_all=False)` | Samples framebuffer pixel alpha at `(x, y)` to detect clicks on the avatar mesh (`bool` or `["HitPartBody"]`). |
 | `model.on_before_draw` / `model.on_after_draw` | Optional render hooks `fn(model)` called immediately before and after `Draw()`. |

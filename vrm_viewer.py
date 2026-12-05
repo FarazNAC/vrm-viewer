@@ -6,7 +6,7 @@ Simplified VRM 3D Avatar Rendering Engine (vrm_viewer.py)
 Streamlined build for VRoid Studio VRM 0.x & 1.0 models:
 1. Simple, clean mouth open/close loop (SetSpeakingMouth / SetMouthOpen)
    - Uses ONLY the single primary mouth-open target ('aa' / 'Fcl_MTH_A')
-     with no multi-vowel mixing or expression stacking.
+	 with no multi-vowel mixing or expression stacking.
    - Smoothly loops open -> close with natural cadence while speaking.
 2. Simple, clean auto-blink (SetAutoBlink)
    - Uses ONLY the primary blink target ('blink' / 'Fcl_EYE_Close').
@@ -556,7 +556,7 @@ class _SimpleMouthAndBlink:
 		self.auto_blink: bool = True
 		self._blink_timer: float = 2.5
 		self._blink_t: float = 0.0
-		self._blink_phase: str = "idle"  # "idle" | "closing" | "hold" | "opening"
+		self._blink_phase: str = "idle"	 # "idle" | "closing" | "hold" | "opening"
 		self.blink_weight: float = 0.0
 
 		# Mouth open/close loop state
@@ -714,6 +714,7 @@ class VRMModel:
 		self.skins: List[Any] = []
 		self.spring_chains: List[Dict[str, Any]] = []
 		self.spring_colliders: List[Dict[str, Any]] = []
+		self.spring_sensitivity: float = 5.0
 
 		self.draw_calls: List[Any] = []
 		self._vaos: List[int] = []
@@ -1726,6 +1727,7 @@ class VRMModel:
 
 		return mesh_target_to_slot
 
+
 	def _parse_vrm_spring_bones(self, gltf: Dict[str, Any]):
 		self.spring_chains.clear()
 		self.spring_colliders.clear()
@@ -1747,7 +1749,7 @@ class VRMModel:
 			for bg in sec.get("boneGroups", []):
 				stiff = float(bg.get("stiffiness", bg.get("stiffness", 1.0)))
 				drag = float(bg.get("dragForce", 0.4))
-				grav_power = float(bg.get("gravityPower", 0.0))
+				grav_power = float(bg.get("gravityPower", 0.1))
 				gdir = bg.get("gravityDir", {"x": 0.0, "y": -1.0, "z": 0.0})
 				grav_dir = np.array(gdir if isinstance(gdir, list) else [gdir.get("x", 0.0), gdir.get("y", -1.0), gdir.get("z", 0.0)], dtype=np.float32)
 				hit_r = float(bg.get("hitRadius", 0.02))
@@ -2214,6 +2216,58 @@ class VRMModel:
 			ld = wq
 		cr[ni] = Quat.norm(Quat.mul(ld, cr[ni]))
 
+	def reset_spring_defaults(self):
+		self.spring_sensitivity = 8.0
+		self.gravity_power = 0.1
+		self.SetSpringSensitivity(self.spring_sensitivity)
+		self.SetSpringParameters(stiffness_scale=1.0, gravity_power=self.gravity_power)
+	def SetSpringSensitivity(self, value: float):
+		self.spring_sensitivity = max(0.1, float(value))
+	def SetSpringParameters(
+		self,
+		stiffness_scale: float = 1.0,
+		gravity_power: Optional[float] = None,
+		gravity_dir: Optional[Sequence[float]] = None,
+		drag: Optional[float] = None,
+	):
+		"""
+		Dynamically tune spring bone parameters across all spring chains.
+		- stiffness_scale: Multiplier for joint stiffness (e.g. 0.5 to make bones softer and more sensitive).
+		- gravity_power: Overrides or sets absolute gravity power for all spring joints.
+		- gravity_dir: Overrides gravity direction vector (e.g. [0.0, -1.0, 0.0]).
+		- drag: Overrides drag force (air resistance) in range [0.0, 1.0].
+		"""
+		if not self.spring_chains:
+			return
+
+		g_dir_arr = (
+			np.array(gravity_dir, dtype=np.float32)
+			if gravity_dir is not None
+			else None
+		)
+
+		for chain in self.spring_chains:
+			for j in chain["joints"]:
+				if stiffness_scale != 1.0:
+					j["stiffness"] = max(0.0, float(j["stiffness"]) * float(stiffness_scale))
+				if gravity_power is not None:
+					j["gravity_power"] = max(0.0, float(gravity_power))
+				if g_dir_arr is not None:
+					j["gravity_dir"] = g_dir_arr.copy()
+				if drag is not None:
+					j["drag"] = max(0.0, min(1.0, float(drag)))
+
+	def BoostSpringSensitivity(self, sensitivity: float = 1.5):
+		"""
+		Quick helper to make spring bones more sensitive by reducing stiffness 
+		and moderately boosting gravity pull.
+		"""
+		scale = max(0.1, 1.0 / float(sensitivity))
+		for chain in self.spring_chains:
+			for j in chain["joints"]:
+				j["stiffness"] = max(0.0, j["stiffness"] * scale)
+				j["gravity_power"] = max(0.05, j["gravity_power"] * (1.0 + (sensitivity - 1.0) * 0.5))
+
 	def _step_spring_bones(self, dt: float, gm: List[np.ndarray], cr: List[np.ndarray]):
 		if not self.spring_enabled or not self.spring_chains or dt <= 0.0:
 			return
@@ -2229,8 +2283,8 @@ class VRMModel:
 
 				inertia = (j["curr_tail"] - j["prev_tail"]) * (1.0 - min(0.95, j["drag"]))
 				rest_dir = Quat.rot(Quat.norm(Quat.mul(parent_rot, self.base_r[ni])), j["local_axis"])
-				stiff_force = rest_dir * (j["stiffness"] * sub_dt * 12.0)
-				grav_force = j["gravity_dir"] * (j["gravity_power"] * sub_dt * 4.0)
+				stiff_force = rest_dir * ((j["stiffness"] / self.spring_sensitivity) * sub_dt * 12.0)
+				grav_force = j["gravity_dir"] * (max(0.01, j["gravity_power"] * self.spring_sensitivity) * sub_dt * 2.0)
 
 				next_tail = j["curr_tail"] + inertia + stiff_force + grav_force
 				delta = next_tail - head_pos
