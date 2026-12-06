@@ -90,91 +90,146 @@ _QID = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
 class Quat:
 	@staticmethod
 	def norm(q: np.ndarray) -> np.ndarray:
-		n = float(np.linalg.norm(q))
-		return (q / n).astype(np.float32) if n >= 1e-6 else _QID.copy()
+		x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+		n = math.sqrt(x * x + y * y + z * z + w * w)
+		if n < 1e-6:
+			return _QID.copy()
+		inv = 1.0 / n
+		out = np.empty(4, dtype=np.float32)
+		out[0], out[1], out[2], out[3] = x * inv, y * inv, z * inv, w * inv
+		return out
 
 	@staticmethod
 	def mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-		x1, y1, z1, w1 = a
-		x2, y2, z2, w2 = b
-		return np.array([
-			w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-			w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-			w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-			w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
-		], dtype=np.float32)
+		x1, y1, z1, w1 = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+		x2, y2, z2, w2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+		out = np.empty(4, dtype=np.float32)
+		out[0] = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
+		out[1] = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
+		out[2] = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
+		out[3] = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
+		return out
 
 	@staticmethod
 	def conj(q: np.ndarray) -> np.ndarray:
-		return np.array([-q[0], -q[1], -q[2], q[3]], dtype=np.float32)
+		out = np.empty(4, dtype=np.float32)
+		out[0], out[1], out[2], out[3] = -float(q[0]), -float(q[1]), -float(q[2]), float(q[3])
+		return out
 
 	@staticmethod
 	def rot(q: np.ndarray, v: np.ndarray) -> np.ndarray:
-		return Quat.mul(
-			Quat.mul(q, np.array([v[0], v[1], v[2], 0.0], dtype=np.float32)),
-			Quat.conj(q)
-		)[:3]
+		# Direct Rodrigues quaternion-vector formula: zero intermediate Quat.mul/conj calls!
+		qx, qy, qz, qw = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+		vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+		tx = 2.0 * (qy * vz - qz * vy)
+		ty = 2.0 * (qz * vx - qx * vz)
+		tz = 2.0 * (qx * vy - qy * vx)
+		out = np.empty(3, dtype=np.float32)
+		out[0] = vx + qw * tx + (qy * tz - qz * ty)
+		out[1] = vy + qw * ty + (qz * tx - qx * tz)
+		out[2] = vz + qw * tz + (qx * ty - qy * tx)
+		return out
 
 	@staticmethod
 	def euler(yaw: float, pitch: float, roll: float = 0.0) -> np.ndarray:
 		cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
 		cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
 		cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
-		return np.array([
-			cy * sp * cr + sy * cp * sr,
-			sy * cp * cr - cy * sp * sr,
-			cy * cp * sr - sy * sp * cr,
-			cy * cp * cr + sy * sp * sr
-		], dtype=np.float32)
+		out = np.empty(4, dtype=np.float32)
+		out[0] = cy * sp * cr + sy * cp * sr
+		out[1] = sy * cp * cr - cy * sp * sr
+		out[2] = cy * cp * sr - sy * sp * cr
+		out[3] = cy * cp * cr + sy * sp * sr
+		return out
 
 	@staticmethod
 	def from_to(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
-		n1 = float(np.linalg.norm(v_from))
-		n2 = float(np.linalg.norm(v_to))
+		fx, fy, fz = float(v_from[0]), float(v_from[1]), float(v_from[2])
+		tx, ty, tz = float(v_to[0]), float(v_to[1]), float(v_to[2])
+		n1 = math.sqrt(fx * fx + fy * fy + fz * fz)
+		n2 = math.sqrt(tx * tx + ty * ty + tz * tz)
 		if n1 < 1e-6 or n2 < 1e-6:
 			return _QID.copy()
-		u = v_from / n1
-		v = v_to / n2
-		dot = float(np.dot(u, v))
+		ux, uy, uz = fx / n1, fy / n1, fz / n1
+		vx, vy, vz = tx / n2, ty / n2, tz / n2
+		dot = ux * vx + uy * vy + uz * vz
 		if dot >= 0.99999:
 			return _QID.copy()
+		out = np.empty(4, dtype=np.float32)
 		if dot <= -0.99999:
-			ortho = np.array([1.0, 0.0, 0.0], dtype=np.float32) if abs(u[0]) <= 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
-			ax = np.cross(u, ortho)
-			ax /= max(1e-6, float(np.linalg.norm(ax)))
-			return np.array([ax[0], ax[1], ax[2], 0.0], dtype=np.float32)
-		c = np.cross(u, v)
-		return Quat.norm(np.array([c[0], c[1], c[2], 1.0 + dot], dtype=np.float32))
+			if abs(ux) <= 0.9:
+				ax, ay, az = 0.0, uz, -uy
+			else:
+				ax, ay, az = -uz, 0.0, ux
+			inv = 1.0 / max(1e-6, math.sqrt(ax * ax + ay * ay + az * az))
+			out[0], out[1], out[2], out[3] = ax * inv, ay * inv, az * inv, 0.0
+			return out
+		cx = uy * vz - uz * vy
+		cy = uz * vx - ux * vz
+		cz = ux * vy - uy * vx
+		cw = 1.0 + dot
+		inv = 1.0 / max(1e-6, math.sqrt(cx * cx + cy * cy + cz * cz + cw * cw))
+		out[0], out[1], out[2], out[3] = cx * inv, cy * inv, cz * inv, cw * inv
+		return out
 
 	@staticmethod
 	def slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
-		q0, q1 = Quat.norm(q0), Quat.norm(q1)
-		dot = float(np.dot(q0, q1))
+		x0, y0, z0, w0 = float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3])
+		x1, y1, z1, w1 = float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3])
+		n0 = math.sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+		n1 = math.sqrt(x1 * x1 + y1 * y1 + z1 * z1 + w1 * w1)
+		if n0 >= 1e-6:
+			inv0 = 1.0 / n0
+			x0, y0, z0, w0 = x0 * inv0, y0 * inv0, z0 * inv0, w0 * inv0
+		if n1 >= 1e-6:
+			inv1 = 1.0 / n1
+			x1, y1, z1, w1 = x1 * inv1, y1 * inv1, z1 * inv1, w1 * inv1
+		dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
 		if dot < 0.0:
-			q1, dot = -q1, -dot
+			x1, y1, z1, w1, dot = -x1, -y1, -z1, -w1, -dot
 		if dot > 0.9995:
-			return Quat.norm(q0 + t * (q1 - q0))
-		th0 = np.arccos(np.clip(dot, -1.0, 1.0))
-		s0 = np.sin(th0)
-		th = th0 * t
-		return Quat.norm((np.cos(th) - dot * np.sin(th) / s0) * q0 + (np.sin(th) / s0) * q1)
+			rx = x0 + t * (x1 - x0)
+			ry = y0 + t * (y1 - y0)
+			rz = z0 + t * (z1 - z0)
+			rw = w0 + t * (w1 - w0)
+		else:
+			th0 = math.acos(max(-1.0, min(1.0, dot)))
+			s0 = math.sin(th0)
+			th = th0 * t
+			k0 = math.cos(th) - dot * math.sin(th) / s0
+			k1 = math.sin(th) / s0
+			rx = k0 * x0 + k1 * x1
+			ry = k0 * y0 + k1 * y1
+			rz = k0 * z0 + k1 * z1
+			rw = k0 * w0 + k1 * w1
+		inv = 1.0 / max(1e-6, math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw))
+		out = np.empty(4, dtype=np.float32)
+		out[0], out[1], out[2], out[3] = rx * inv, ry * inv, rz * inv, rw * inv
+		return out
 
 	@staticmethod
 	def from_mat3(R: np.ndarray) -> np.ndarray:
-		tr = float(np.trace(R))
+		r00, r01, r02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
+		r10, r11, r12 = float(R[1, 0]), float(R[1, 1]), float(R[1, 2])
+		r20, r21, r22 = float(R[2, 0]), float(R[2, 1]), float(R[2, 2])
+		tr = r00 + r11 + r22
 		if tr > 0.0:
 			s = math.sqrt(tr + 1.0) * 2.0
-			q = [(R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s, 0.25 * s]
-		elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-			s = math.sqrt(max(1e-12, 1.0 + R[0, 0] - R[1, 1] - R[2, 2])) * 2.0
-			q = [0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s, (R[2, 1] - R[1, 2]) / s]
-		elif R[1, 1] > R[2, 2]:
-			s = math.sqrt(max(1e-12, 1.0 + R[1, 1] - R[0, 0] - R[2, 2])) * 2.0
-			q = [(R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s, (R[0, 2] - R[2, 0]) / s]
+			qx, qy, qz, qw = (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s
+		elif r00 > r11 and r00 > r22:
+			s = math.sqrt(max(1e-12, 1.0 + r00 - r11 - r22)) * 2.0
+			qx, qy, qz, qw = 0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s
+		elif r11 > r22:
+			s = math.sqrt(max(1e-12, 1.0 + r11 - r00 - r22)) * 2.0
+			qx, qy, qz, qw = (r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s
 		else:
-			s = math.sqrt(max(1e-12, 1.0 + R[2, 2] - R[0, 0] - R[1, 1])) * 2.0
-			q = [(R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s]
-		return Quat.norm(np.array(q, dtype=np.float32))
+			s = math.sqrt(max(1e-12, 1.0 + r22 - r00 - r11)) * 2.0
+			qx, qy, qz, qw = (r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s
+		inv = 1.0 / max(1e-6, math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+		out = np.empty(4, dtype=np.float32)
+		out[0], out[1], out[2], out[3] = qx * inv, qy * inv, qz * inv, qw * inv
+		return out
+
 
 
 # =============================================================================
@@ -276,17 +331,18 @@ class VrmParser:
 
 	@staticmethod
 	def trs_to_mat4(t: np.ndarray, q: np.ndarray, s: np.ndarray) -> np.ndarray:
-		x, y, z, w = q
-		xx, yy, zz = x * x, y * y, z * z
-		xy, xz, yz = x * y, x * z, y * z
-		wx, wy, wz = w * x, w * y, w * z
-		sx, sy, sz = s
-		return np.array([
-			[(1.0 - 2.0 * (yy + zz)) * sx, 2.0 * (xy - wz) * sy, 2.0 * (xz + wy) * sz, t[0]],
-			[2.0 * (xy + wz) * sx, (1.0 - 2.0 * (xx + zz)) * sy, 2.0 * (yz - wx) * sz, t[1]],
-			[2.0 * (xz - wy) * sx, 2.0 * (yz + wx) * sy, (1.0 - 2.0 * (xx + yy)) * sz, t[2]],
-			[0.0, 0.0, 0.0, 1.0]
-		], dtype=np.float32)
+		x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+		sx, sy, sz = float(s[0]), float(s[1]), float(s[2])
+		x2, y2, z2 = x + x, y + y, z + z
+		xx, xy, xz = x * x2, x * y2, x * z2
+		yy, yz, zz = y * y2, y * z2, z * z2
+		wx, wy, wz = w * x2, w * y2, w * z2
+		out = np.empty((4, 4), dtype=np.float32)
+		out[0, 0] = (1.0 - (yy + zz)) * sx; out[0, 1] = (xy - wz) * sy; out[0, 2] = (xz + wy) * sz; out[0, 3] = t[0]
+		out[1, 0] = (xy + wz) * sx; out[1, 1] = (1.0 - (xx + zz)) * sy; out[1, 2] = (yz - wx) * sz; out[1, 3] = t[1]
+		out[2, 0] = (xz - wy) * sx; out[2, 1] = (yz + wx) * sy; out[2, 2] = (1.0 - (xx + yy)) * sz; out[2, 3] = t[2]
+		out[3, 0] = 0.0; out[3, 1] = 0.0; out[3, 2] = 0.0; out[3, 3] = 1.0
+		return out
 
 	@staticmethod
 	def node_trs(node: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -2271,50 +2327,85 @@ class VRMModel:
 	def _step_spring_bones(self, dt: float, gm: List[np.ndarray], cr: List[np.ndarray]):
 		if not self.spring_enabled or not self.spring_chains or dt <= 0.0:
 			return
-
+		self._spring_accum = getattr(self, "_spring_accum", 0.0) + dt
+		if self._spring_accum < 0.014:
+			return
 		sub_dt = min(dt, 0.033)
+		sens = self.spring_sensitivity
+		inv_sens_dt12 = (1.0 / sens) * sub_dt * 12.0
+		grav_scale = sens * sub_dt * 2.0
+
+		# 1. Batch-compute all collider world positions ONCE per frame (instead of 100x per frame)
+		has_cols = bool(self.spring_colliders)
+		if has_cols:
+			col_mats = np.stack([gm[c["node"]] for c in self.spring_colliders], axis=0)
+			col_offs = np.stack([c["offset"] for c in self.spring_colliders], axis=0)
+			col_rads = np.array([c["radius"] for c in self.spring_colliders], dtype=np.float32)
+			col_world_pos = col_mats[:, :3, 3] + np.einsum("cij,cj->ci", col_mats[:, :3, :3], col_offs)
+
+		# 2. Step each spring joint using fast Python floats (zero per-joint np.array allocations)
 		for chain in self.spring_chains:
 			for j in chain["joints"]:
 				ni = j["node"]
 				pi = self.parent[ni]
 				parent_mat = gm[pi] if pi >= 0 else np.eye(4, dtype=np.float32)
 				parent_rot = Quat.from_mat3(parent_mat[:3, :3])
-				head_pos = gm[ni][:3, 3]
+				
+				hx, hy, hz = float(gm[ni][0, 3]), float(gm[ni][1, 3]), float(gm[ni][2, 3])
+				cx, cy, cz = float(j["curr_tail"][0]), float(j["curr_tail"][1]), float(j["curr_tail"][2])
+				px, py, pz = float(j["prev_tail"][0]), float(j["prev_tail"][1]), float(j["prev_tail"][2])
 
-				inertia = (j["curr_tail"] - j["prev_tail"]) * (1.0 - min(0.95, j["drag"]))
-				rest_dir = Quat.rot(Quat.norm(Quat.mul(parent_rot, self.base_r[ni])), j["local_axis"])
-				stiff_force = rest_dir * ((j["stiffness"] / self.spring_sensitivity) * sub_dt * 12.0)
-				grav_force = j["gravity_dir"] * (max(0.01, j["gravity_power"] * self.spring_sensitivity) * sub_dt * 2.0)
+				drag_keep = 1.0 - min(0.95, j["drag"])
+				ix = (cx - px) * drag_keep
+				iy = (cy - py) * drag_keep
+				iz = (cz - pz) * drag_keep
 
-				next_tail = j["curr_tail"] + inertia + stiff_force + grav_force
-				delta = next_tail - head_pos
-				dlen = float(np.linalg.norm(delta))
+				world_base_r = Quat.norm(Quat.mul(parent_rot, self.base_r[ni]))
+				rest_dir = Quat.rot(world_base_r, j["local_axis"])
+				rx, ry, rz = float(rest_dir[0]), float(rest_dir[1]), float(rest_dir[2])
+
+				stiff_s = j["stiffness"] * inv_sens_dt12
+				grav_s = max(0.01, j["gravity_power"] * grav_scale)
+				gd = j["gravity_dir"]
+
+				nx = cx + ix + rx * stiff_s + float(gd[0]) * grav_s
+				ny = cy + iy + ry * stiff_s + float(gd[1]) * grav_s
+				nz = cz + iz + rz * stiff_s + float(gd[2]) * grav_s
+
+				blen = j["length"]
+				dx, dy, dz = nx - hx, ny - hy, nz - hz
+				dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
 				if dlen > 1e-6:
-					next_tail = head_pos + (delta / dlen) * j["length"]
+					inv_d = blen / dlen
+					nx, ny, nz = hx + dx * inv_d, hy + dy * inv_d, hz + dz * inv_d
 				else:
-					next_tail = head_pos + rest_dir * j["length"]
+					nx, ny, nz = hx + rx * blen, hy + ry * blen, hz + rz * blen
 
-				for col in self.spring_colliders:
-					c_mat = gm[col["node"]]
-					c_pos = c_mat[:3, 3] + (c_mat[:3, :3] @ col["offset"])
-					diff = next_tail - c_pos
-					dist = float(np.linalg.norm(diff))
-					min_d = col["radius"] + j["radius"]
-					if 1e-6 < dist < min_d:
-						next_tail = c_pos + (diff / dist) * min_d
-						vec = next_tail - head_pos
-						vlen = max(1e-6, float(np.linalg.norm(vec)))
-						next_tail = head_pos + (vec / vlen) * j["length"]
+				# 3. Vectorized collision check against all colliders at once
+				if has_cols:
+					next_tail = np.array([nx, ny, nz], dtype=np.float32)
+					diffs = next_tail - col_world_pos
+					dists = np.linalg.norm(diffs, axis=1)
+					min_ds = col_rads + j["radius"]
+					hits = (dists > 1e-6) & (dists < min_ds)
+					if np.any(hits):
+						for idx in np.flatnonzero(hits):
+							push = col_world_pos[idx] + (diffs[idx] / dists[idx]) * min_ds[idx]
+							vx, vy, vz = float(push[0]) - hx, float(push[1]) - hy, float(push[2]) - hz
+							vlen = max(1e-6, math.sqrt(vx * vx + vy * vy + vz * vz))
+							inv_v = blen / vlen
+							nx, ny, nz = hx + vx * inv_v, hy + vy * inv_v, hz + vz * inv_v
+							next_tail[0], next_tail[1], next_tail[2] = nx, ny, nz
 
-				j["prev_tail"] = j["curr_tail"].copy()
-				j["curr_tail"] = next_tail
+				j["prev_tail"][0], j["prev_tail"][1], j["prev_tail"][2] = cx, cy, cz
+				j["curr_tail"][0], j["curr_tail"][1], j["curr_tail"][2] = nx, ny, nz
 
-				aim_dir = next_tail - head_pos
+				aim_dir = np.array([nx - hx, ny - hy, nz - hz], dtype=np.float32)
 				rot_delta = Quat.from_to(rest_dir, aim_dir)
-				world_rot = Quat.norm(Quat.mul(rot_delta, Quat.mul(parent_rot, self.base_r[ni])))
+				world_rot = Quat.norm(Quat.mul(rot_delta, world_base_r))
 				cr[ni] = Quat.norm(Quat.mul(Quat.conj(parent_rot), world_rot))
-				lm_local = VrmParser.trs_to_mat4(self.base_t[ni], cr[ni], self.base_s[ni])
-				gm[ni] = parent_mat @ lm_local
+				gm[ni] = parent_mat @ VrmParser.trs_to_mat4(self.base_t[ni], cr[ni], self.base_s[ni])
+
 
 	def _apply_layers(self, dt: float, anim_dt: float, ct: List[np.ndarray], cr: List[np.ndarray], cs: List[np.ndarray]):
 		if not self.layers or not self.clips:
